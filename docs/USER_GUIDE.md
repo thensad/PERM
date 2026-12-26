@@ -586,7 +586,7 @@ All 79 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with
 
 | Operator | What it does | Arguments |
 |---|---|---|
-| `bridge_preset` | Switch on the connection details of the girder-bridge study with the paper's sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts on 0.15 m x 15 mm base plates, offset layers tied through the thickness, 0.25 m local zones and the girder checks | – |
+| `bridge_preset` | Switch on the connection details of the girder-bridge study with the paper's sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts tied rigidly to the slab over 0.15 x 0.15 m, offset layers tied through the thickness, 0.25 m local zones and the girder checks | – |
 | `reset_details` | Switch every connection detail off: loads on their nodes, supports at their nodes, no base plates, no layer ties, no local zones, no girder checks (the plain shell model) | – |
 
 ### 8b. Reinforcement layout

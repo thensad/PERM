@@ -1,7 +1,10 @@
 # Verification
 
-PERM v41 (`perm.py`, SHA-256 `c1615dc678ba3751…`), December 2026. The numbers on this page come from the scripts in `tests/`,
+PERM v41 (`perm.py`, SHA-256 `2dcc1d64022ea3fe…`), December 2026. The numbers on this page come from the scripts in `tests/`,
 except the speed table and the large model. How to run them: [tests/README.md](../tests/README.md).
+
+The last change of `perm.py` ties the posts of the bridge preset rigidly to the deck. All scripts except `test_ui.py` were run again
+after it on Linux and gave the same numbers. The Windows runs and `test_ui.py` are from before this change.
 
 These checks show that PERM solves its equations correctly and agrees with known solutions. They do not show that a model of
 your structure is right: that depends on the mesh, materials, supports and loads you give it.
@@ -112,8 +115,8 @@ Reference values: the simply supported plate is the Navier double sine series (K
 | 400 266 | time | 94 s | 8.8 s |
 | | peak memory | 3.9 GB | 1.8 GB |
 
-**A large model.** A scanned girder bridge with railing (161 802 shells, 967 302 degrees of freedom, pads, base plates and tied
-layers) under a uniform deck load, on a Windows PC with 32 GB of memory:
+**A large model.** A scanned girder bridge with railing (161 802 shells, 967 302 degrees of freedom, bearing pads, posts tied
+rigidly to the deck, tied layers) under a uniform deck load, on a Windows PC with 32 GB of memory:
 
 - PyPardiso: the solve took 19 s, the whole analysis about 6 minutes, and Blender used up to 6.8 GB.
 - The residual was 3e-4 and the last correction 1e-5 of the largest displacement. A second solution with another factorisation
