@@ -4,10 +4,10 @@ run the hover inspector. Needs a display (on a server: Xvfb) and --enable-event-
     blender --enable-event-simulate --python-exit-code 1 --python tests/test_ui.py -- --addon perm.py [--site <SciPy folder>] [--shots <folder>]
 
 Blender's console output is the record: the script prints 'UI RESULT: PASS' and quits with exit code 0, or prints
-what failed. A Python error inside a panel or dialog draw is printed by Blender as a traceback; run_ui_tests.sh
+what failed. A Python error inside a panel or dialog draw is printed by Blender as a traceback; run_ui_test.sh
 greps the log for it.
 """
-import os, sys, math, traceback, tempfile, importlib
+import os, sys, math, traceback, tempfile, importlib, json
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 import perm_testlib as T
@@ -179,6 +179,14 @@ def s_model():
     scn.perm_sl_mode = 'NORMAL'; scn.perm_sl_pressure = 1500.0
     op("perm.set_surface_load")
     T.obj_mode(); T.activate(o)
+    # load presets from the interface (5c); the last preset is then written in the section
+    T.activate(o); scn.perm_lp_clear = 0.0; scn.perm_lp_replace = False
+    op("perm.walk_select")
+    scn.perm_lp_pattern = 'WIDTH_A'
+    op("perm.load_pedestrian")
+    T.obj_mode(); T.activate(o)
+    if not o.get("perm_load_preset"):
+        fail("load preset in the interface: nothing written")
     scn.perm_apply_gravity = True
     scn.perm_case_name = "ui_test"
     op("perm.bridge_preset")
@@ -242,6 +250,28 @@ def s_range():
     scn.perm_reaction_scale = 2.0
     shot("11_filter_manual_range")
     scn.perm_viz_filter = 'ALL'; scn.perm_color_range = 'AUTO'; scn.perm_result_opacity = 1.0
+    # section 8b with the reinforcement layout on: first without, then with its text block
+    scn.perm_opt_show = True; scn.perm_opt_reinf_layout = True
+    scroll_panel(8); shot("11a_reinforcement_no_text"); scroll_panel(-8)
+    op("perm.reinforcement_rules")
+    if bpy.data.texts.get(scn.perm_opt_reinf_text) is None:
+        fail("reinforcement rules in the interface: no text block")
+    scroll_panel(8); shot("11a_reinforcement"); scroll_panel(-8)
+    scn.perm_opt_reinf_layout = False
+    # modal analysis from the interface; the list of modes is then drawn in its own panel
+    scn["perm_last_source"] = STATE["obj"].name
+    scn.perm_modal_case = "ui"; scn.perm_modal_n = 4
+    T.activate(STATE["obj"])
+    op("perm.modal")
+    if len(json.loads(scn.get("perm_modal_rows", "[]") or "[]")) != 4:
+        fail("modal analysis in the interface: no list of modes")
+    scn.perm_modal_mode = 1; scn.perm_modal_animate = False
+    op("perm.modal_show")
+    ob_m = bpy.data.objects.get("PERM_modes_ui")
+    if ob_m is not None:
+        ob_m.hide_set(True)
+    T.activate(STATE["obj"])
+    scroll_panel(8); shot("11b_modal"); scroll_panel(-8)
 
 
 # dialogs: open with INVOKE_DEFAULT (their draw code runs), look, press Esc

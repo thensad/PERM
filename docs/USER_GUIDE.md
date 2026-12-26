@@ -9,7 +9,9 @@ unit is brought to metres by scaling the object (millimetres: scale 0.001); the 
 
 If SciPy is missing, the panel starts with a red box and the **Install SciPy** button (see the README).
 
-![The PERM panel, from top to bottom](images/panel_overview.png)
+![The PERM panels from top to bottom; the start of section 9 is left out](images/panel_overview.png)
+
+The panel *PERM Modal Analysis* is described under its own heading.
 
 ## The model, the working copy and the result meshes
 
@@ -111,6 +113,7 @@ Edit Mode, select vertices, **Assign Restraint to Selection**, give a name and a
 | PINNED | ux, uy, uz |
 | ROLLER X / Y / Z | the two translations other than the named axis |
 | CUSTOM | the degrees of freedom you tick |
+| ELASTIC | none rigidly: springs kx, ky, kz (N/m) to the ground along X, Y, Z at each vertex, rotations free |
 
 Axes are the global axes. Examples for CUSTOM: a simple support of a plate edge is `uz`; a symmetry plane with
 normal X is `ux, ry, rz`; with normal Y it is `uy, rx, rz`.
@@ -121,6 +124,15 @@ suitably placed); otherwise the solver reports it or gives very large displaceme
 
 Bearing pads are not a restraint type. Keep PINNED or ROLLER on the bearing vertices (8 or fewer per group) and
 switch on **Supports on bearing pads** in 8b: at the analysis each of those vertices becomes a pad.
+
+**ELASTIC** models elastomeric bearings or a flexible foundation. Each vertex of the group gets a spring to
+the ground along each global axis with the stiffness given (N/m; 0 leaves that direction free). With bearing pads
+on, the springs act on each pad as a whole (the weighted mean displacement of its nodes), one set per support
+vertex, as the rigid PINNED and ROLLER pads do. **Link along X** adds a spring along X between the vertices (pads)
+of the group, taken in order across the span: an end diaphragm or end block that ties the ends of two girders
+together. The link is part of the structure, so the reactions are the forces of the springs to the ground; the
+report lists, for each spring, its displacement and force. A model on ELASTIC supports only must have springs in
+enough directions and places to hold it (for a bridge: kx, ky and kz at both ends).
 
 ## 4b. Connections
 
@@ -232,6 +244,26 @@ vector per face when it is set: if you rotate the object or flip normals afterwa
 Surface loads are not the patch load. *Point loads on a patch* (8b) spreads a point load of section 5 over a
 patch; it does not use this section. If both are set, both act.
 
+## 5c. Load presets
+
+Pedestrian and truck loads, written as ordinary surface loads (5b): afterwards they can be seen, selected, changed and
+cleared there.
+
+1. **Select walking surface** selects the near-horizontal faces with nothing above them; steel faces (E ≥ 100 GPa) are left
+   out and do not count as cover. With a *Clear width* only the strip of that width about the centreline is taken. Check
+   the selection and correct it by hand.
+2. **Apply pedestrian load** puts the pressure (typed in psf, 1 psf = 47.88 Pa) on all selected faces, on one half of the
+   width, or on one half of the length.
+3. **Apply truck** puts a two-axle truck on the selected faces: four tire patches, each scaled to its exact wheel load.
+   **Fill in H5** types in an H truck of 10 kips; check these values against your code. A patch that reaches beyond the
+   selected faces is cut there and keeps its load. *Position for the largest moment* is the classical position of two
+   loads on a simple span.
+
+*Replace the surface loads* (on by default) removes all other surface loads of the model first.
+
+A face cut by the edge of a pattern or patch carries the pressure times its covered share, spread over the whole face, so
+totals are exact and positions are exact to a fraction of one face.
+
 ## 5.5 Self-Weight
 
 Tick **Apply self-weight to all elements**. The weight is density × thickness × area (bars: density × area ×
@@ -258,6 +290,16 @@ Each analysis writes a text report (materials, mass, supports and reactions, loa
 extremes per material, equilibrium checks, bars and connections) and adds one line to `PERM_results_log.csv`.
 The report is also in the Text Editor as `PERM_Results.txt`.
 
+**Which library solves the equations.** PERM uses PyPardiso where it is installed (see the README), otherwise SciPy. If
+PyPardiso cannot solve a model, SciPy takes over. The report names the library in the line *Linear solver*.
+
+**Solution check.** The next line of the report gives the residual |K u − F| / |F| and, where PERM computed one, the size of
+a further correction of the displacements relative to the largest displacement. The solution is accepted when the residual
+is below 1e-6 or the correction below 1e-4. A model with very stiff links (posts on base plates, tied layers, strongly
+warped faces) can show a residual of 1e-4 and a correction of 1e-6: the results are then good to about that correction. If
+neither limit is met, the status bar and the report say that the results must not be used. The usual causes are a missing
+support, a part that is not connected to the rest, or a mechanism (see 4b).
+
 Read the console (*Window > Toggle System Console* on Windows) after the first run of a model: PERM lists the
 materials and thicknesses it used, the mass, the supports and every warning.
 
@@ -274,11 +316,60 @@ Options that refine how loads and supports meet the mesh. They come from the gir
 | Tie offset layers together | For a slab modelled by two surfaces (top and underside) with shell offsets: each lower-layer node is tied to the upper-layer node above it. |
 | Local zone radius | Adds to the report the stress extremes without the elements closer than this to a support node, a point-load node or a stiff-to-soft material joint. 0 = off. |
 | Girder checks and span report | Console advice on girder supports, and in the report the positions along the span, the deflection per girder line and the midspan section. |
+| Reinforcement layout | Shells of the concrete materials get a layered section: concrete plus bars and strands at their own heights. The layout is a text block of rules (see below). Used by RUN ANALYSIS and the modal analysis. Off for a new model. |
 
 The span axis is the horizontal line between the two support groups that are farthest apart.
 
-**Bridge preset (paper settings)** sets all of them to the values of the study; **All details off** switches
-them off and keeps the sizes.
+**Reinforcement layout, step by step.** It works on any flat or nearly flat concrete shell model: a slab, a wall, a girder. For a
+quick model the *ρ steel* of a Cross-Section (2. Cross-Sections) is enough; the layout is for bars whose position matters.
+
+1. Assign the materials and Cross-Sections, and give the concrete faces a material of their own, for example `concrete`. The faces
+   must be quads.
+2. Assign the supports. They define the span axis, and with it the directions *along the span* and *across*.
+3. Tick **Reinforcement layout** and click **Default rules**: PERM writes an example with assumed values into the text block named there.
+4. Open that text in Blender's Text Editor and replace it by your bars.
+5. Click **RUN ANALYSIS** and read the line *Reinforcement* of the report: it says in how many shells the layout was used.
+
+A slab 0.20 m thick with a bottom mesh (10 mm bars at 139 mm along the span) and top bars; copy it and change the values:
+
+```json
+{
+ "concrete": {"materials": ["concrete"]},
+ "steels":   {"bars": {"type": "rebar", "Es": 200e9}},
+ "girder":   {"materials": ["concrete"], "flange_thickness": 0.20},
+ "bars": [
+  {"name": "bottom, along the span", "steel": "bars", "materials": ["concrete"], "direction": "span",   "area_per_m": 565e-6, "depth": -0.07},
+  {"name": "bottom, across",         "steel": "bars", "materials": ["concrete"], "direction": "across", "area_per_m": 335e-6, "depth": -0.06},
+  {"name": "top, along the span",    "steel": "bars", "materials": ["concrete"], "direction": "span",   "area_per_m": 335e-6, "depth": 0.07}
+ ]
+}
+```
+
+The entries, in m and Pa:
+
+- `concrete`: `materials`, the names of the materials that are concrete. Their quads get the layered section; the *ρ steel* of their
+  Cross-Sections is then not used.
+- `steels`: for each name the type (`rebar` with `Es`, or `strand` with `Ep`).
+- `girder`: `materials` of the girder webs (heights are measured from their soffit) and `flange_thickness`. For a slab or a wall:
+  its own material and thickness.
+- `bars`: a list. Each entry has `name`, `steel`, `materials` (of the shells it lies in) and `direction` (`span`, `across` or `vertical`), and then
+  - a mesh: `area_per_m` (m² of steel per m of width) and `depth` (distance from the middle of the shell, positive to the side its
+    normal points to; `flange_mid` = the middle of the flange), or
+  - lines: `"lines": true`, `heights` above the soffit, `area` of one bar, and `band`, the height over which each line is spread (at least
+    about one element). `end_length` keeps only the bars near both ends.
+
+The section is linear elastic and uncracked: each bar adds its area times its modulus at its height, so extension and bending are
+coupled where the steel is not symmetric. The concrete that the bars displace is not subtracted. A strand may have `eps0`, its
+initial strain, and `transfer_length`, with `fpu` in its steel: PERM then uses the slope of the stress-strain curve of the
+strand at that strain, and no strand stiffness within the transfer length. The prestressing force itself is not applied.
+
+The directions are straight lines (span, across, vertical), so the layout is not made for curved shells such as domes or pipes.
+
+If the text block is missing or cannot be read, the report and the status
+bar say that the layout was **not** used.
+
+**Bridge preset (paper settings)** sets the other options of this section to the values of the study; **All details off**
+switches them off and keeps the sizes. Neither changes the reinforcement layout.
 
 ## 9. Results Visualization
 
@@ -301,6 +392,45 @@ the view moves to it, on the result mesh or on the model.
 
 Removes every restraint, point load and surface load and their markers. Materials, sections, element types,
 offsets and connections stay.
+
+## PERM Modal Analysis panel
+
+![Panel PERM Modal Analysis on an example bridge](images/modal_panel.png)
+
+Natural frequencies, mode shapes and frequency response of the model as RUN ANALYSIS builds it: the same materials, sections,
+supports, connections and details. Linear elastic, with a lumped mass from the densities. Loads are not used.
+
+### 1. Natural frequencies
+
+Type the number of modes and click **Run modal analysis**. *Near (Hz)* = 0 gives the lowest modes, any other value the modes
+nearest to that frequency. The list gives number, frequency, main direction (along the span, across it, vertical) and the
+effective modal mass in that direction as a share of the total mass. A torsional mode is listed as vertical with a mass near
+zero; so are local modes of a railing, listed as across. Read the mass before you call a mode the fundamental one.
+
+### 2. Mode shape animation
+
+Choose a mode and click **Play mode**; the arrows go to the previous or next mode; **Stop, show the model** puts the scene back.
+
+- *Colors*: **Moving** shows the movement at each instant, **Steady** the largest movement of each point, **Texture** no colors.
+- *Largest movement* and *Time of one cycle* are display values. A mode shape has no physical size, and the panel says how
+  many times slower than real the animation runs.
+
+### 3. Frequency response (spectrum)
+
+The response of the structure to a unit force at one point, as measured in a hammer test.
+
+1. In Edit Mode select a vertex and click **Set hammer point**; select others and click **Add response point** (up to eight).
+2. Choose the direction of the hit and of the response, and the curve: accelerance (acceleration per force), mobility
+   (velocity per force) or receptance (displacement per force).
+3. Type the damping, one value for all modes and, if you have them, values of single modes as `1:2.2, 2:1.4`. **The model does
+   not compute damping**, and the height of every peak depends directly on it.
+4. **Calculate the spectrum** draws the curve in the 3D view, with the mode numbers above it, and lists the peaks.
+
+The curve is the sum of the computed modes. Modes above the last one are left out; the panel says from which frequency on the
+curve becomes less reliable. Compute more modes to go higher.
+
+Files, in `<results folder>/modal_<case>/` and `<results folder>/frequency_response_<name>/`: the mode table (CSV), the mode shapes (NPZ),
+the curves (CSV with magnitude, real and imaginary part; SVG; PNG) and text reports.
 
 ## PERM Articulated Data panel
 
@@ -333,7 +463,7 @@ The operators are listed below. In Edit Mode operators act on the current select
 
 ## Command reference
 
-All 65 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with their defaults; the result-map switches of `run_solver` (`viz_*`, all on by default) are left out.
+All 79 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with their defaults; the result-map switches of `run_solver` (`viz_*`, all on by default) are left out.
 
 ### Top of the panel
 
@@ -391,7 +521,7 @@ All 65 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with
 
 | Operator | What it does | Arguments |
 |---|---|---|
-| `assign_bc` | Assign selected vertices as a new BC/restraint group | `group_name=''`, `bc_type='PINNED'`, `fix_ux=False`, `fix_uy=False`, `fix_uz=True`, `fix_rx=False`, `fix_ry=False`, `fix_rz=False` |
+| `assign_bc` | Assign selected vertices as a new BC/restraint group | `group_name=''`, `bc_type='PINNED'`, `fix_ux=False`, `fix_uy=False`, `fix_uz=True`, `fix_rx=False`, `fix_ry=False`, `fix_rz=False`, `k_x=0.0`, `k_y=0.0`, `k_z=0.0`, `k_link=0.0` (ELASTIC, N/m) |
 | `select_assignment` | Select the vertices of a BC or load group in edit mode | `group_name=''` |
 | `deselect_assignment` | Deselect the vertices of a BC or load group in edit mode | `group_name=''` |
 | `remove_assignment` | Remove an entire BC or load group (and its markers) | `group_name=''` |
@@ -426,6 +556,15 @@ All 65 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with
 | `select_surface_load_faces` | Select every face that carries a surface load | – |
 | `clear_surface_load` | Remove the surface load from the selected faces (Edit Mode), or from all faces | `all_faces=False` |
 
+### 5c. Load presets
+
+| Operator | What it does | Arguments |
+|---|---|---|
+| `walk_select` | Select the walking surface: the near-horizontal faces with nothing above them (steel faces are left out and do not count as cover), within the clear width about the centreline. Check the selection and correct it by hand | – |
+| `load_pedestrian` | Put the pedestrian load on the selected faces (the walking surface) as a surface load, vertical, per unit of face area: on all of it, on one half of the width, or on one half of the length | – |
+| `truck_h` | Fill in an H truck: total weight in tons x 2 kips, 20 % on the front axle, axles 14 ft apart, wheels 6 ft apart, tire patch 10 x 20 in. These values are assumptions; check them against your code | `tons=5.0` |
+| `load_truck` | Put a two-axle truck on the selected faces (the walking surface): four tire patches as surface loads, each scaled to its exact wheel load. A patch that reaches beyond the selected faces is cut there and keeps its load | – |
+
 ### 6. Markers, 7. Edit Helpers
 
 | Operator | What it does | Arguments |
@@ -450,6 +589,12 @@ All 65 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with
 | `bridge_preset` | Switch on the connection details of the girder-bridge study with the paper's sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts on 0.15 m x 15 mm base plates, offset layers tied through the thickness, 0.25 m local zones and the girder checks | – |
 | `reset_details` | Switch every connection detail off: loads on their nodes, supports at their nodes, no base plates, no layer ties, no local zones, no girder checks (the plain shell model) | – |
 
+### 8b. Reinforcement layout
+
+| Operator | What it does | Arguments |
+|---|---|---|
+| `reinforcement_rules` | Write an example of the reinforcement rules (assumed values) into the text block named in the panel; edit it in Blender's Text Editor | – |
+
 ### 9. Results Visualization
 
 | Operator | What it does | Arguments |
@@ -473,6 +618,20 @@ All 65 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with
 | Operator | What it does | Arguments |
 |---|---|---|
 | `clear_assignments` | Remove every restraint and every load of the model (point loads, surface loads) and their markers | – |
+
+### PERM Modal Analysis panel
+
+| Operator | What it does | Arguments |
+|---|---|---|
+| `modal` | Natural frequencies and mode shapes of the model as 'PERM: Solve FEA' builds it (linear elastic, lumped mass). Blocks Blender while it runs | – |
+| `mode_play` | Play the mode chosen in the list: the bridge moves in this mode, again and again. The model itself is hidden meanwhile | – |
+| `mode_step` | Previous or next mode of the list | `step=1` |
+| `mode_stop` | End the animation and show the model again, as it was before | – |
+| `mode_reload` | Fill the list from the last modal analysis stored in this file | – |
+| `modal_show` | Show the chosen mode shape on the object 'PERM_modes_<case>' | – |
+| `frf_point` | Take the selected vertex (of several: the one nearest to their middle) as the hammer point or as a response point | `kind='HIT'` |
+| `frf` | Frequency response of the model at the response points for a hit at the hammer point, from the modes of the last modal analysis. Writes the curve (CSV, SVG, PNG) and a report | – |
+| `modal_folder` | Open the folder with the files of the last run | `which='MODAL'` |
 
 ### PERM Articulated Data panel
 

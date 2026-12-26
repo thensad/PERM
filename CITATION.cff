@@ -1,9 +1,9 @@
 cff-version: 1.2.0
 message: "If you use PERM, please cite the paper below."
 title: "PERM - Physics-Encoded Reality Modeling"
-version: "32"
+version: "41"
 license: GPL-3.0-or-later
-repository-code: "https://github.com/thensad/PERM_FEA_solver"
+repository-code: "https://github.com/thensad/PERM"
 authors:
   - family-names: "Nuraliyev"
     given-names: "Sadig"

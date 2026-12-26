@@ -641,6 +641,107 @@ if os.path.exists(EX):
         import traceback; traceback.print_exc()
     T.obj_mode()
 
+# a small T-beam of shells for the modal analysis and the load presets
+scenario("N0 T-beam for the modal analysis and the load presets")
+T.clear_scene()
+Lp, bfp, hfp, bwp, hp = 3.0, 0.6, 0.10, 0.10, 0.40
+zfp = hp - hfp / 2; xs = np.linspace(0, Lp, 13); ys = np.linspace(-bfp / 2, bfp / 2, 5); zs = np.linspace(0, zfp, 4)
+Vp, Fp, ix = [], [], {}
+def _v(p):
+    k = tuple(np.round(p, 6))
+    if k not in ix:
+        ix[k] = len(Vp); Vp.append(tuple(float(c) for c in p))
+    return ix[k]
+flp, wbp = [], []
+for i in range(len(xs) - 1):
+    for j in range(len(ys) - 1):
+        flp.append(len(Fp)); Fp.append((_v((xs[i], ys[j], zfp)), _v((xs[i + 1], ys[j], zfp)), _v((xs[i + 1], ys[j + 1], zfp)), _v((xs[i], ys[j + 1], zfp))))
+    for k in range(len(zs) - 1):
+        wbp.append(len(Fp)); Fp.append((_v((xs[i], 0, zs[k])), _v((xs[i + 1], 0, zs[k])), _v((xs[i + 1], 0, zs[k + 1])), _v((xs[i], 0, zs[k + 1]))))
+tb = T.new_mesh("tbeam", Vp, Fp)
+call("perm.add_material", name="flange", youngs_modulus=31.7e9, poissons_ratio=0.2, density=2500.0)
+call("perm.add_material", name="web", youngs_modulus=31.7e9, poissons_ratio=0.2, density=2500.0)
+call("perm.add_section", name="S", thickness=0.10)
+scn.perm_section_index = len(scn.perm_sections) - 1
+for mname, faces in (("flange", flp), ("web", wbp)):
+    scn.perm_material_index = [m.name for m in scn.perm_materials].index(mname)
+    select_faces(tb, faces); call("perm.assign_material_to_faces"); call("perm.assign_section_to_faces"); T.obj_mode()
+call("perm.reset_details")
+select_verts(tb, [i for i, p in enumerate(Vp) if abs(p[0]) < 1e-9 and abs(p[1]) < 1e-9 and abs(p[2]) < 1e-9])
+call("perm.assign_bc", group_name="A", bc_type='PINNED'); T.obj_mode()
+select_verts(tb, [i for i, p in enumerate(Vp) if abs(p[0] - Lp) < 1e-9 and abs(p[1]) < 1e-9 and abs(p[2]) < 1e-9])
+call("perm.assign_bc", group_name="B", bc_type='ROLLER_X'); T.obj_mode()
+select_verts(tb, [i for i, p in enumerate(Vp) if abs(p[1]) < 1e-9 and (abs(p[0]) < 1e-9 or abs(p[0] - Lp) < 1e-9) and p[2] > 1e-9])
+call("perm.assign_bc", group_name="lat", bc_type='CUSTOM', fix_ux=False, fix_uy=True, fix_uz=False); T.obj_mode()
+select_faces(tb, flp); scn.perm_sl_mode = 'GLOBAL'; scn.perm_sl_vector = (0.0, 0.0, -1000.0); scn.perm_sl_add = False
+call("perm.set_surface_load"); T.obj_mode()
+scn.perm_apply_gravity = True; scn.perm_gravity_z = -9.81
+scn["perm_last_source"] = tb.name
+
+# reinforcement layout (8b) on the T-beam; the numbers are checked in test_layout.py
+scenario("N0b reinforcement layout: default rules, then rules for this T-beam")
+scn.perm_opt_reinf_text = "PERM_reinforcement.json"
+call("perm.reinforcement_rules")
+txt = bpy.data.texts.get("PERM_reinforcement.json")
+if txt is None or "flange mesh across" not in txt.as_string():
+    note("reinforcement_rules: the rules text was not written")
+else:
+    txt.clear(); txt.write(json.dumps(dict(perm.PERM_RL_EXAMPLE, concrete={"materials": ["flange", "web"]},
+        bars=[dict(b, materials=["flange" if m == "deck" else m for m in b["materials"]]) for b in perm.PERM_RL_EXAMPLE["bars"]])))
+    scn.perm_opt_reinf_layout = True
+    s_l = T.solve(tb, gravity=True)
+    if len((getattr(s_l, "_rl_layout", None) or {}).get("eids", [])) != len(Fp):
+        note("reinforcement layout: not used in the analysis")
+    scn.perm_opt_reinf_layout = False
+T.obj_mode()
+
+# modal analysis on the T-beam; the numbers are checked in test_modal.py
+scenario("N modal analysis")
+T.activate(tb); scn["perm_last_source"] = tb.name
+scn.perm_modal_case = "cmd"; scn.perm_modal_n = 4; scn.perm_modal_shapes = True
+call("perm.modal")
+if bpy.data.objects.get("PERM_modes_cmd") is None or not os.path.isfile(os.path.join(scn.get("perm_modal_dir", ""), "cmd_modes.csv")):
+    note("modal: the mode-shape object or the CSV is missing")
+scn.perm_modal_mode = 2; scn.perm_modal_animate = True
+call("perm.modal_show")
+scn.perm_modal_mode = 50
+call("perm.modal_show", expect=('CANCELLED',))            # no such mode: refuses with a message
+T.activate(tb)
+
+# panel 'PERM Modal Analysis' on the same modes; the numbers are checked in test_modal_panel.py
+scenario("N1 modal panel")
+scn.perm_mode_index = 0; call("perm.mode_play"); call("perm.mode_step"); call("perm.mode_stop"); call("perm.mode_stop", expect=('CANCELLED',))
+scn.perm_mode_items.clear(); call("perm.mode_reload")
+if len(scn.perm_mode_items) != 4:
+    note("modal panel: the list does not have four modes")
+T.activate(tb); select_faces(tb, flp[:1]); call("perm.frf_point", kind='HIT'); call("perm.frf_point", kind='RESP'); T.obj_mode()
+scn.perm_frf_case = "cmd"; call("perm.frf")
+if not all(os.path.isfile(os.path.join(scn.get("perm_frf_dir", ""), "cmd" + x)) for x in ("_frf.csv", "_frf.svg", "_report.txt")):
+    note("frequency response: a file is missing")
+call("perm.modal_folder", which='FRF'); call("perm.frf_point", kind='CLEAR'); call("perm.frf", expect=('CANCELLED',))
+T.activate(tb)
+
+# load presets (5c) on the T-beam; the numbers are checked in test_loads.py
+scenario("O load presets")
+T.activate(tb); scn.perm_lp_clear = 0.0; scn.perm_lp_replace = True
+call("perm.walk_select"); T.obj_mode()
+A_fl = sum(tb.data.polygons[i].area for i in flp)
+if sorted(p.index for p in tb.data.polygons if p.select) != sorted(flp):
+    note("walk_select: the flange top was not selected")
+T.activate(tb); T.edit(tb, 'FACE'); scn.perm_lp_pattern = 'SPAN_A'
+call("perm.load_pedestrian")
+call("perm.truck_h", tons=5.0)
+scn.perm_lp_truck_gauge = 0.3; scn.perm_lp_truck_axle = 1.0; scn.perm_lp_replace = False
+call("perm.load_truck")
+T.obj_mode()
+if abs(-tb["perm_surface_load_info"][3] - (90 * 47.880259 * A_fl / 2 + 44482.216)) > 0.5:
+    note(f"load presets: total {-tb['perm_surface_load_info'][3]:.1f} N, expected {90 * 47.880259 * A_fl / 2 + 44482.216:.1f} N")
+scn.perm_lp_truck_side = 4.0
+T.activate(tb); T.edit(tb, 'FACE')
+call("perm.load_truck", expect=('CANCELLED',))           # wheels off the surface: refuses with a message
+scn.perm_lp_truck_side = 0.0; scn.perm_lp_replace = True
+T.obj_mode(); T.activate(tb)
+
 # modal tool: needs a window (tested in the UI run); in background it must refuse cleanly
 scenario("M modal inspect (background)")
 call("perm.inspect_results", mode='INVOKE_DEFAULT', expect=('CANCELLED', 'RUNNING_MODAL', 'FINISHED', 'PASS_THROUGH'))

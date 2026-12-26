@@ -35,11 +35,12 @@ def model(name, V, F, E, nu, rho, t, tri_edges=(), edges=()):
     return o
 
 
-def sup(o, fn, name, kind, dofs=""):
+def sup(o, fn, name, kind, dofs="", **springs):
     idx = [v.index for v in o.data.vertices if fn(v.co)]
     assert idx, f"support {name}: no vertices"
     select_verts(o, idx)
     kw = {("fix_" + d): (d in dofs.split()) for d in perm.PERM_DOF_NAMES} if kind == 'CUSTOM' else {}
+    kw.update(springs)                                   # ELASTIC: k_x, k_y, k_z, k_link (N/m)
     call("perm.assign_bc", group_name=name, bc_type=kind, **kw)
     T.obj_mode()
     return idx
@@ -314,6 +315,48 @@ sup(o, lambda c: c.x > 1e-6, "guide", 'CUSTOM', "uy uz")
 pload(o, lambda c: near(c.x, Lb), "tip", fx=5000.0)
 s = T.solve(o)
 check("7c truss on 12 edges, extension = P L / E A (A from the section)", u_at(s, (Lb, 0, 0))[0], 5000.0 * Lb / (200e9 * 6.0e-4), rtol=1e-6)
+
+# ---------------------------------------------------------------- 8. elastic supports (v33)
+kx = 2.0e6
+o = bar_model('TRUSS_T2')
+sup(o, lambda c: near(c.x), "root", 'ELASTIC', k_x=kx, k_y=1.0e9, k_z=1.0e9)
+sup(o, lambda c: c.x > 1e-6, "guide", 'CUSTOM', "uy uz")
+pload(o, lambda c: near(c.x, Lb), "tip", fx=5000.0)
+s = T.solve(o)
+check("8a truss on an axial spring (ELASTIC root): extension = P / k + P L / E A", u_at(s, (Lb, 0, 0))[0],
+      5000.0 / kx + 5000.0 * Lb / (200e9 * 6.0e-4), rtol=1e-6)
+check("8b reaction of the spring = -P", float(s.results.reaction_forces[:, 0].sum()), -5000.0, rtol=1e-6)
+# two parallel bars, their roots on axial springs tied by a link (an end diaphragm), opposite tip forces
+T.clear_scene()
+V2 = V + [(x, 1.0, z) for (x, y, z) in V]
+E2 = Ed + [(a + n + 1, b + n + 1) for (a, b) in Ed]
+o = T.new_mesh("Bars", V2, [], E2)
+call("perm.add_material", name="Steel", youngs_modulus=200e9, poissons_ratio=0.3, density=0.0)
+call("perm.add_section", name="Bar", thickness=0.01, area=6.0e-4)
+scn.perm_material_index = 0; scn.perm_section_index = 0
+sec = scn.perm_sections[0]; sec.beam_shape = 'RECT'; sec.dim_b = 0.02; sec.dim_h = 0.03
+call("perm.add_element_type", name="E", kind='TRUSS_T2'); scn.perm_element_type_index = 0
+select_verts(o, range(len(V2)), 'EDGE'); call("perm.assign_element_type", replace_existing=True); T.obj_mode()
+call("perm.reset_details")
+kl = 3.0e6
+sup(o, lambda c: near(c.x), "roots", 'ELASTIC', k_x=kx, k_y=1.0e9, k_z=1.0e9, k_link=kl)
+sup(o, lambda c: c.x > 1e-6, "guide", 'CUSTOM', "uy uz")
+pload(o, lambda c: near(c.x, Lb) and near(c.y), "tipA", fx=5000.0)
+pload(o, lambda c: near(c.x, Lb) and near(c.y, 1.0), "tipB", fx=-5000.0)
+s = T.solve(o)
+check("8c two roots on springs tied by a link: root movement = P / (k + 2 k_link)", u_at(s, (0, 0, 0))[0],
+      5000.0 / (kx + 2.0 * kl), rtol=1e-6)
+check("8d ... the other root moves the other way", u_at(s, (0, 1.0, 0))[0], -5000.0 / (kx + 2.0 * kl), rtol=1e-6)
+# a square plate on four corner springs (kz) under a centre load: by symmetry each corner carries P/4
+a, nq, Pc, kz = 1.0, 8, -4000.0, 5.0e6
+V3, F3 = T.grid(a, a, nq, nq)
+o = model("PlateOnSprings", V3, F3, 30e9, 0.2, 0.0, 0.05)
+corner = lambda c: (near(c.x) or near(c.x, a)) and (near(c.y) or near(c.y, a))
+sup(o, corner, "corners", 'ELASTIC', k_x=1.0e8, k_y=1.0e8, k_z=kz)
+pload(o, lambda c: near(c.x, a / 2) and near(c.y, a / 2), "centre", fz=Pc)
+s = T.solve(o)
+check("8e plate on four corner springs: corner settlement = P / (4 kz)", u_at(s, (0, 0, 0))[2], Pc / (4.0 * kz), rtol=1e-6)
+check("8f sum of the spring reactions = -P", float(s.results.reaction_forces[:, 2].sum()), -Pc, rtol=1e-6)
 
 bad = [c for c in T.CHECKS if not c['ok']]
 print(f"\n================ benchmarks: {len(T.CHECKS) - len(bad)} of {len(T.CHECKS)} checks pass ================")

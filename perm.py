@@ -36,10 +36,16 @@ Stage 2, analysis (PERMSolver)
     (panel section '8b. Connection details')
   * 6 DOF per node (ux, uy, uz, theta_x, theta_y, theta_z), sparse CSR assembly, direct solve of K u = F
   * stress and strain per element at the top and bottom fibre, von Mises and principal stresses
+  * reinforcement layout: bars and strands placed by rules in layered concrete shells (linear elastic)
+  * modal analysis (lumped mass) and load presets (pedestrian load, two-axle truck) in the panel
+  * panel 'PERM Modal Analysis': list of the modes, each mode moving on the model with its displacement as
+    colour, frequency response (accelerance, mobility, receptance) by modal superposition with typed-in damping
+  * RUN ANALYSIS solves with PyPardiso (Intel MKL PARDISO) where it is installed, otherwise with SciPy alone
   * results drawn on the mesh through colour attributes; a text report per analysis
 
 Units: SI throughout (m, N, Pa, kg). One Blender unit = 1 m.
-Requires NumPy (ships with Blender) and SciPy (not shipped: the panel has an 'Install SciPy' button).
+Requires NumPy (ships with Blender) and SciPy (not shipped: the panel has an 'Install SciPy' button). PyPardiso is
+optional: the same results, faster and with less memory on large meshes.
 """
 # Add-on metadata: the file installs through Edit > Preferences > Add-ons > Install from Disk.
 bl_info = {
@@ -47,7 +53,7 @@ bl_info = {
     "author": "Sadig Nuraliyev, Furkan Luleci",
     "description": "Linear finite element analysis on any surface mesh: shells, trusses and beams, "
                    "joints between mesh parts, results drawn on the mesh",
-    "version": (32, 0, 0),
+    "version": (41, 0, 0),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > PERM",
     "category": "Object",
@@ -58,11 +64,44 @@ import math
 import re
 import time
 import numpy as np
+import json
 from mathutils import Vector, Matrix
 from dataclasses import dataclass, field
 from typing import List, Dict, Tuple, Optional, Set
 from enum import Enum, auto
 from collections import defaultdict, Counter
+
+# Intel MKL (used by PyPardiso) reads these when it is first loaded: the same numbers in repeat runs on the same computer.
+# Values set before Blender starts are kept.
+import os as _perm_os
+_perm_os.environ.setdefault("MKL_DYNAMIC", "FALSE"); _perm_os.environ.setdefault("MKL_CBWR", "AUTO")
+
+
+def _perm_find_mkl() -> str:
+    """v41: PyPardiso looks for Intel's MKL library in Blender's own Python folder only. Installed with
+    'pip install --target <user scripts>/modules' (the folder of 'Install SciPy') the library lies there: its path goes to
+    PYPARDISO_MKL_RT, the variable that PyPardiso reads. A value set before Blender starts is kept."""
+    if _perm_os.environ.get("PYPARDISO_MKL_RT"):
+        return _perm_os.environ["PYPARDISO_MKL_RT"]
+    import glob
+    try:
+        base = bpy.utils.user_resource('SCRIPTS', path="modules") or ""
+    except Exception:
+        base = ""
+    for parts in (("Library", "bin", "mkl_rt*.dll"), ("lib", "libmkl_rt.so*")):
+        hits = sorted(glob.glob(_perm_os.path.join(glob.escape(base), *parts))) if base else []
+        if hits:
+            _perm_os.environ["PYPARDISO_MKL_RT"] = hits[0]
+            if hasattr(_perm_os, "add_dll_directory"):
+                try:
+                    _perm_os.add_dll_directory(_perm_os.path.dirname(hits[0]))
+                except OSError:
+                    pass
+            return hits[0]
+    return ""
+
+
+_perm_find_mkl()
 
 # SciPy for sparse matrix assembly and solving. Blender does not ship SciPy: the PERM panel shows an
 # 'Install SciPy' button when it is missing (PERM_OT_InstallSciPy), and every command that needs it says so.
@@ -136,16 +175,99 @@ def _perm_need_scipy(op) -> bool:
 # LINEAR SOLVER
 # ─────────────────────────────────────────────────────────────────────────────
 # K is symmetric positive definite (supports are penalty springs on the
-# diagonal and solve() symmetrises K), so the LU factorisation uses a symmetric
-# fill-reducing ordering (MMD on K + K^T) and diagonal pivots. That keeps the
-# factors much smaller than the general-purpose spsolve default (COLAMD): same
-# answer to round-off, several times faster, less memory. If it fails, the
-# plain spsolve call is used.
+# diagonal and solve() symmetrises K).
+# v41: PyPardiso (Intel MKL PARDISO), where it is installed, factorises half of
+# K, scaled to a unit diagonal, on all cores. Otherwise, or when its solution is
+# not accepted, SciPy: the LU factorisation with a symmetric fill-reducing
+# ordering (MMD on K + K^T) and diagonal pivots, which keeps the factors much
+# smaller than the general-purpose spsolve default (COLAMD). If that fails too,
+# the plain spsolve call is used.
+#
+# A solution is accepted when |K·u - F| / |F| is below 1e-6, or when a further
+# correction, u += K^-1 (F - K·u), changes it by less than 1e-4 of the largest
+# translation and of the largest rotation. The second test is for models with
+# rigid links (warped quads, base plates, pads, joints), many thousand times
+# stiffer than the shell: the rounding of u, 1e-16 of it, times that stiffness
+# is a force, and the residual cannot become smaller than that in double
+# precision. The size of the correction says what matters, how far u itself is
+# settled; it is written in the report. Example: a scanned bridge of 967,302 DOF
+# with links up to 7e5 times stiffer than the shell: residual 3e-4, correction
+# 4e-6; two different factorisations gave displacements, stresses and reactions
+# that agree within 4e-6 of their largest values.
+PERM_SOLVE_RESIDUAL = 1e-6
+PERM_SOLVE_CORRECTION = 1e-4
+_PERM_SOLVE_INFO = {}                    # of the last solution: 'correction' (None: not needed), 'steps', 'accepted'
+
+
+def _perm_correction_size(du, u) -> float:
+    """Largest entry of du relative to the largest entry of u, translations and rotations apart (6 DOF per node)."""
+    if len(u) % 6:
+        return float(np.abs(du).max() / (np.abs(u).max() or 1.0))
+    du, u = np.abs(du).reshape(-1, 6), np.abs(u).reshape(-1, 6)
+    return max(float(du[:, k].max() / (u[:, k].max() or 1.0)) for k in (slice(0, 3), slice(3, 6)))
+
+
+def _perm_refine(K, F, solve, u, max_steps=10):
+    """Corrections u += solve(F - K·u) while they make the residual smaller. Returns (u, relative residual, size of
+    the last correction computed, corrections applied). That size estimates the error left in u."""
+    nF = float(np.linalg.norm(F)) or 1.0
+    R = F - K @ u; r = float(np.linalg.norm(R)) / nF; size = float("inf"); steps = 0
+    while np.isfinite(r) and steps < max_steps:
+        du = solve(R); size = _perm_correction_size(du, u)
+        u2 = u + du; R2 = F - K @ u2; r2 = float(np.linalg.norm(R2)) / nF
+        if not r2 < r:
+            break
+        u, R, r = u2, R2, r2; steps += 1
+        if size < 1e-14:
+            break
+    return u, r, size, steps
+
+
+def _perm_solve_accepted(u, r, size) -> bool:
+    return bool(np.all(np.isfinite(u)) and (r < PERM_SOLVE_RESIDUAL or size < PERM_SOLVE_CORRECTION))
+
+
+def _perm_solve_pardiso(K, F):
+    """v41: K·u = F with PyPardiso. Returns (u, method name, relative residual), or None when PyPardiso is not
+    installed or its solution is not accepted (SciPy then takes over)."""
+    try:
+        import pypardiso
+    except ImportError:
+        return None
+    K = K.tocsr(); d = np.abs(K.diagonal()); d = 1.0 / np.sqrt(np.where(d > 0, d, 1.0))
+    A = sparse.triu(K, format="csr"); A.sort_indices()                       # half of K, scaled: d_i K_ij d_j
+    A.data = A.data * np.repeat(d, np.diff(A.indptr)) * d[A.indices]
+    for mtype, kind in ((2, "positive definite"), (-2, "indefinite")):       # Cholesky, then LDL^T
+        ps = None
+        try:
+            ps = pypardiso.PyPardisoSolver(mtype=mtype); ps.factorize(A)
+            solve = lambda b: d * np.asarray(ps.solve(A, d * b), dtype=float).reshape(-1)
+            u, r, size, steps = _perm_refine(K, F, solve, solve(F))
+            if _perm_solve_accepted(u, r, size):
+                _PERM_SOLVE_INFO.update(correction=size, steps=steps)
+                return u, f"PyPardiso (MKL PARDISO, symmetric {kind})", r
+            print(f"[PERM Solver] PyPardiso ({kind}): residual {r:.1e}, last correction {size:.1e} of u: not accepted")
+        except Exception as e:
+            print(f"[PERM Solver] PyPardiso ({kind}) failed ({e.__class__.__name__}: {e})")
+            if isinstance(e, ImportError):                                   # the package is there, Intel's library is not
+                break
+        finally:
+            if ps is not None:
+                try:
+                    ps.free_memory(everything=True)
+                except Exception:
+                    pass
+    print("[PERM Solver] Solving with SciPy instead")
+    return None
 
 
 def _perm_linear_solve(K, F):
     """Solve K·u = F. Returns (u, method name, relative residual |K·u - F| / |F|)."""
     F = np.asarray(F, dtype=float)
+    _PERM_SOLVE_INFO.clear(); _PERM_SOLVE_INFO.update(correction=None, steps=0, accepted=True)
+    sol = _perm_solve_pardiso(K, F)
+    if sol is not None:
+        return sol
     nF = float(np.linalg.norm(F)) or 1.0
 
     def _res(u):
@@ -154,16 +276,23 @@ def _perm_linear_solve(K, F):
     try:
         lu = spla.splu(sparse.csc_matrix(K), permc_spec="MMD_AT_PLUS_A",
                        diag_pivot_thresh=0.0, options={"SymmetricMode": True})
-        u = lu.solve(F)
+        u = lu.solve(F); r = _res(u); size = float("inf"); steps = 0
+        if np.all(np.isfinite(u)) and not r < PERM_SOLVE_RESIDUAL:           # v41: the second test, as for PyPardiso
+            u, r, size, steps = _perm_refine(K, F, lu.solve, u)
         del lu
-        r = _res(u)
-        if np.all(np.isfinite(u)) and r < 1e-6:
+        if _perm_solve_accepted(u, r, size):
+            _PERM_SOLVE_INFO.update(correction=size if np.isfinite(size) else None, steps=steps)
             return u, "SciPy SuperLU, symmetric ordering", r
         print(f"[PERM Solver] Symmetric LU residual {r:.1e} is too large; solving again with spsolve")
     except Exception as e:
         print(f"[PERM Solver] Symmetric LU failed ({e.__class__.__name__}: {e}); solving again with spsolve")
-    u = spla.spsolve(K, F)
-    return u, "SciPy spsolve (COLAMD)", _res(u)
+    u = spla.spsolve(K, F); r = _res(u)
+    _PERM_SOLVE_INFO.update(accepted=bool(np.all(np.isfinite(u)) and r < PERM_SOLVE_RESIDUAL))
+    return u, "SciPy spsolve (COLAMD)", r
+
+
+PERM_NOT_SOLVED_MSG = ("The equations have no reliable solution: the model, or a part of it, is probably not held by its "
+                       "supports in every direction. Do not use these results")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -260,6 +389,7 @@ class FEElement:
     rebar_ratio: float = 0.0      # A_s / (b·t), total over top+bottom mats
     rebar_cover: float = 0.0      # m, face → bar-centroid distance (each mat)
     steel_modulus: float = 0.0    # E_s (Pa); 0 = ignore rebar
+    section_name: str = ""        # v33: name of the scene Section the element took its thickness and rebar from
     # ── Shell offset ──────────────────────────────────────────────────
     # Signed distance (m) from the nodes to the shell's MID-surface, along the
     # element normal (local +z). 0 = mid-surface on the nodes (classic shell).
@@ -385,7 +515,7 @@ def _perm_resolve_source(context):
     came from, or the last model analysed. None if there is none."""
     obj = context.active_object
     if obj is not None and obj.type == 'MESH':
-        if not _perm_is_result(obj):
+        if not _perm_is_result(obj) and not (obj.get("perm_modal") and obj.get("perm_source_name") in bpy.data.objects):
             return obj                       # the mesh you are working on IS the model
         src = obj.get("perm_source_name")    # a result mesh -> the model it came from
         if src and src in bpy.data.objects:
@@ -1205,6 +1335,7 @@ class BCType(Enum):
     ROLLER_Y = auto()    # ux, uz fixed; uy, rotations free
     ROLLER_Z = auto()    # ux, uy fixed; uz, rotations free
     CUSTOM = auto()
+    ELASTIC = auto()     # v33: springs along X, Y, Z (N/m per support node, or per bearing pad); rotations free
 
 
 class LoadType(Enum):
@@ -1220,6 +1351,11 @@ class BoundaryCondition:
     bc_type: BCType
     node_set: str
     prescribed_values: Dict[str, float] = field(default_factory=dict)
+    # v33, ELASTIC only: spring stiffness along global X, Y, Z in N/m for each support node (each bearing pad when
+    # bearing pads are on); 0 = free in that direction. link: N/m of a spring along global X between the support's
+    # nodes (pads) taken in order across the span (an end diaphragm that ties the girder ends together); 0 = none.
+    springs: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+    link: float = 0.0
 
 
 @dataclass
@@ -1556,21 +1692,28 @@ class PERMSolver:
         self._prescribed_values: Dict[int, float] = {}
         self.results = FEAResults()
 
+        self._rl_layout = None             # layered sections of the reinforcement layout (built on demand)
         print(f"[PERM Solver] Initialized: {self.n_nodes} nodes, "
               f"{self.n_elements} elements, {self.n_dofs} DOFs (6 DOF/node)")
 
     # ── BC / LOAD API (unchanged surface) ───────────────────────────────
 
     def add_boundary_condition(self, name: str, bc_type: BCType, node_set: str,
-                                prescribed_values: Dict[str, float] = None) -> None:
+                                prescribed_values: Dict[str, float] = None,
+                                springs: Tuple[float, float, float] = (0.0, 0.0, 0.0), link: float = 0.0) -> None:
         if node_set not in self.converter.node_sets:
             available = list(self.converter.node_sets.keys())
             raise KeyError(f"Node set '{node_set}' not found. Available: {available}")
+        springs = tuple(max(float(k), 0.0) for k in (tuple(springs) + (0.0, 0.0, 0.0))[:3])
         bc = BoundaryCondition(name=name, bc_type=bc_type, node_set=node_set,
-                               prescribed_values=prescribed_values or {})
+                               prescribed_values=prescribed_values or {}, springs=springs, link=max(float(link), 0.0))
         self.boundary_conditions.append(bc)
         n = len(self.converter.node_sets[node_set])
-        print(f"[PERM Solver] BC '{name}': {bc_type.name} on '{node_set}' ({n} nodes)")
+        extra = ""
+        if bc_type == BCType.ELASTIC:
+            extra = (" | springs per node/pad kx, ky, kz = " + ", ".join(f"{k/1e6:.4g}" for k in springs) + " MN/m"
+                     + (f", link along X {bc.link/1e6:.4g} MN/m" if bc.link > 0 else ""))
+        print(f"[PERM Solver] BC '{name}': {bc_type.name} on '{node_set}' ({n} nodes){extra}")
 
     def add_nodal_force(self, node_set: str, fx: float = 0.0, fy: float = 0.0,
                         fz: float = 0.0, name: str = "") -> None:
@@ -2297,6 +2440,48 @@ class PERMSolver:
                     vals_list.append(stab)
         print(f"[PERM Solver] Stabilized {len(truss_only_nodes)} truss-only nodes")
 
+    # ── layered sections (reinforcement layout) ─────────────────────────────────────────────────
+    def _rl_prepare_layout(self):
+        """Layered sections from the scene's reinforcement rules (PERM_RL_RULES): QUAD4 shells of the concrete materials the
+        rules name. Returns a dict (empty when the option is off)."""
+        if self._rl_layout is not None:
+            return self._rl_layout
+        self._rl_layout = {}
+        rules = PERM_RL_RULES
+        if not rules:
+            return self._rl_layout
+        conc = set(rules["concrete"]["materials"])
+        mats = self.converter.materials
+        els = [(eid, e) for eid, e in self.converter.elements.items()
+               if not getattr(e, 'viz_only', False) and getattr(e.element_type, 'name', '') == 'QUAD4'
+               and not getattr(e, 'membrane_only', False) and not getattr(e, 'bending_only', False)
+               and getattr(mats.get(e.material_id, mats[0]), 'name', '') in conc]
+        if not els:
+            print("[PERM] reinforcement layout: no QUAD4 shell of the materials " + ", ".join(sorted(conc)))
+            return self._rl_layout
+        Q = np.array([[self.node_id_to_index[n] for n in e.node_ids] for _, e in els], np.int64)
+        names = np.array([mats.get(e.material_id, mats[0]).name for _, e in els])
+        t = np.array([float(e.thickness) for _, e in els])
+        off = np.array([float(getattr(e, 'offset', 0.0) or 0.0) for _, e in els])
+        ax, _ = self._span_axes()
+        L = perm_rl_layout(self.node_coords, Q, names, t, off, ax, rules)
+        self._rl_layout = dict(row={eid: i for i, (eid, _) in enumerate(els)}, eids=[eid for eid, _ in els], Q=Q, t=t, off=off, L=L)
+        print(f"[PERM] reinforcement layout: layered sections for {len(els):,} shells of "
+              + ", ".join(sorted(set(names.tolist()))) + "; smeared rebar ratios of their sections not used")
+        return self._rl_layout
+
+    def _rl_layered_K(self, rows):
+        """Stiffness of layered shells, global 24 x 24 each, with Young's modulus of their materials now."""
+        lay = self._rl_layout; mats = self.converter.materials; els = self.converter.elements; L = lay["L"]
+        rows = np.asarray(rows, np.int64); out = np.zeros((len(rows), 24, 24))
+        m = [mats.get(els[lay["eids"][r]].material_id, mats[0]) for r in rows]
+        E = np.array([float(x.youngs_modulus) for x in m]); nu = np.array([float(x.poissons_ratio) for x in m])
+        for a in range(0, len(rows), 4000):
+            r = rows[a:a + 4000]
+            out[a:a + 4000] = perm_rl_stiffness(self.node_coords[lay["Q"][r]], lay["t"][r], lay["off"][r], E[a:a + 4000], nu[a:a + 4000],
+                                                L["A"][r], L["z"][r], L["c"][r], L["s"][r], L["Eb"][r])
+        return out
+
     def _compute_element_stiffness(self, elem: FEElement) -> Tuple[np.ndarray, np.ndarray]:
         """Compute element K and return (K_global, T_block_3x3).
 
@@ -2317,6 +2502,11 @@ class PERMSolver:
         n_nodes_elem = {'TRI3': 3, 'TRI6': 6, 'QUAD4': 4, 'QUAD8': 8}.get(etype_name)
         if n_nodes_elem is None:
             raise ValueError(f"Unsupported element type: {etype}")
+
+        lay = self._rl_prepare_layout()                    # layered section of the reinforcement layout
+        if lay and elem.id in lay["row"]:
+            _, T = self._compute_local_system(coords[:4])
+            return self._rl_layered_K([lay["row"][elem.id]])[0], T
 
         # Build the local frame from the CORNER nodes (3 tri / 4 quad), then map
         # EVERY node into it — TRI6/QUAD8 membrane integration needs all 6/8
@@ -2797,6 +2987,8 @@ class PERMSolver:
         skipped_by_type = defaultdict(int)
         n_truss = 0
         n_beam = 0
+        lay = self._rl_prepare_layout()           # layered shells are formed together, after the loop
+        rl_rows = []
         n_shell = 0
         n_viz_only = 0
         n_membrane_only = 0        # forced: element type has no bending formulation
@@ -2920,6 +3112,11 @@ class PERMSolver:
                             vals_list.append(Ke[i, j])
                 continue
 
+            if lay and eid in lay["row"]:            # layered section, formed in one batch below
+                rl_rows.append(lay["row"][eid])
+                self._element_T_cache[eid] = self._compute_local_system(self._get_element_coords(elem)[:4])[1]
+                n_shell += 1
+                continue
             try:
                 Ke, T_elem = self._compute_element_stiffness(elem)
             except NotImplementedError:
@@ -2988,6 +3185,17 @@ class PERMSolver:
             print("[PERM Solver]   Fix: re-mesh to QUAD4 (QuadRemesher / Instant "
                   "Meshes).")
             print("[PERM Solver] " + "!" * 62)
+
+        if rl_rows:                                # the layered shells
+            Q = lay["Q"]
+            for a in range(0, len(rl_rows), 8000):
+                part = np.asarray(rl_rows[a:a + 8000], np.int64)
+                K = self._rl_layered_K(part)
+                dofs = (Q[part][:, :, None] * self.DOFS_PER_NODE + np.arange(self.DOFS_PER_NODE)).reshape(-1, 24)
+                rows_list.extend(np.repeat(dofs, 24, axis=1).ravel().astype(np.int32).tolist())
+                cols_list.extend(np.tile(dofs, (1, 24)).ravel().astype(np.int32).tolist())
+                vals_list.extend(K.ravel().tolist())
+            print(f"[PERM] {len(rl_rows):,} layered shells assembled (reinforcement layout)")
 
         # Stabilize truss-only nodes (perpendicular translations + rotational DOFs)
         if n_truss > 0:
@@ -3514,6 +3722,61 @@ class PERMSolver:
 
     # ── BOUNDARY CONDITIONS ─────────────────────────────────────────────
 
+    def _spring_matrix(self, blocks):
+        """Sum of k * c c^T over (dofs, c, k) blocks (springs on weighted node averages)."""
+        rr, cc, vv = [], [], []
+        for dofs, c, k in blocks:
+            a, b = np.meshgrid(dofs, dofs, indexing="ij")
+            rr.append(a.ravel()); cc.append(b.ravel()); vv.append(float(k) * np.outer(c, c).ravel())
+        return sparse.coo_matrix((np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))),
+                                 shape=(self.n_dofs, self.n_dofs)).tocsr()
+
+    def _elastic_support(self, bc, node_ids, centres, spring_blocks, link_blocks, pad_dofs):
+        """v33: an ELASTIC support. Each support node (each bearing pad, when bearing pads are on and the group has at
+        most 8 nodes, as for PINNED / ROLLER) gets springs to the ground along global X, Y, Z (k = bc.springs, N/m;
+        0 = free); rotations are free. bc.link > 0 adds a spring along global X between consecutive nodes (pads) of
+        the group, ordered across the span (an end diaphragm holding the girder ends together)."""
+        D = self.DOFS_PER_NODE
+        k3 = tuple(max(float(k), 0.0) for k in (tuple(bc.springs) + (0.0, 0.0, 0.0))[:3])
+        ids = [nid for nid in node_ids if nid in self.node_id_to_index]
+        if not ids:
+            return
+        use_pads = PERM_BEARING_PADS and 0 < len(ids) <= 8 and len(centres) >= 2
+        oc = None
+        if use_pads:
+            other = [c for nm, c in centres.items() if nm != bc.name]
+            oc = max(other, key=lambda c: float(np.linalg.norm((c - centres[bc.name])[:2])))
+        here, new_set = [], set()
+        for nid in sorted(ids):
+            i = self.node_id_to_index[nid]
+            if use_pads:
+                nodes, w = self._bearing_pad(i, oc)
+            else:
+                nodes, w = np.array([i]), np.array([1.0])
+            for d in range(3):
+                if k3[d] > 0.0:
+                    spring_blocks.append((nodes * D + d, w, k3[d]))
+                    pad_dofs.update((nodes * D + d).tolist())
+            entry = dict(group=bc.node_set, node=nid, nodes=nodes, weights=w, k=k3)
+            here.append(entry); self._support_springs.append(entry)
+            if use_pads:
+                self._bearing_pads.append(entry)
+            new_set.update(self.index_to_node_id[int(k)] for k in nodes)
+        if use_pads:
+            self.converter.node_sets[bc.node_set] = new_set      # the support lists its pad nodes (as PINNED pads)
+        if bc.link > 0.0 and len(here) >= 2:
+            _, ac = self._span_axes()
+            P = self.node_coords
+            pos = [float((P[e['nodes']] * e['weights'][:, None]).sum(0) @ ac) for e in here]
+            order = [here[j] for j in np.argsort(pos)]
+            for a, b in zip(order[:-1], order[1:]):
+                dofs = np.r_[a['nodes'] * D, b['nodes'] * D]          # X of the two weighted averages
+                c = np.r_[a['weights'], -b['weights']]
+                link_blocks.append((dofs, c, float(bc.link)))
+                self._support_links.append(dict(group=bc.node_set, a=a['node'], b=b['node'], k=float(bc.link)))
+        if not any(k3) and not bc.link:
+            print(f"[PERM Solver] ⚠ BC '{bc.name}' is ELASTIC with no spring stiffness - it has no effect.")
+
     def _apply_boundary_conditions(self) -> None:
         self._constrained_dofs.clear()
         self._prescribed_values.clear()
@@ -3524,6 +3787,10 @@ class PERMSolver:
         pad_blocks = []                      # (dof list, weights) of the bearing-pad constraints
         pad_dofs = set()
         self._bearing_pads = []
+        spring_blocks = []                   # v33: (dof list, weights, k) of the elastic supports (springs to the ground)
+        link_blocks = []                     # v33: (dof list, coefficients, k) of the links between the nodes of a support
+        self._support_springs = []
+        self._support_links = []
         _centres = {}
         for bc in self.boundary_conditions:
             ids = [self.node_id_to_index[n] for n in self.converter.node_sets.get(bc.node_set, set()) if n in self.node_id_to_index]
@@ -3532,6 +3799,9 @@ class PERMSolver:
 
         for bc in self.boundary_conditions:
             node_ids = self.converter.node_sets.get(bc.node_set, set())
+            if bc.bc_type == BCType.ELASTIC:     # v33: springs, on bearing pads when they are on
+                self._elastic_support(bc, node_ids, _centres, spring_blocks, link_blocks, pad_dofs)
+                continue
             constrained = self._get_constrained_local_dofs(bc.bc_type,
                                                            bc.prescribed_values)
             if (PERM_BEARING_PADS and constrained and bc.bc_type in (BCType.PINNED, BCType.ROLLER_X, BCType.ROLLER_Y, BCType.ROLLER_Z)
@@ -3568,6 +3838,12 @@ class PERMSolver:
                     prescribed = bc.prescribed_values.get(dof_name, 0.0)
                     self._prescribed_values[global_dof] = prescribed
 
+        # v33: the links between the nodes of an elastic support are part of the structure (in K_free, so the
+        # reactions are the forces of the springs to the ground only)
+        self._K_support_links = None
+        if link_blocks:
+            self._K_support_links = self._spring_matrix(link_blocks)
+            self._K_global = (self._K_global + self._K_support_links).tocsr()
         # Keep the unconstrained K and the applied F: reactions are recovered
         # from them after the solve as R = K·u − F (exact, independent of the
         # penalty value -- unlike penalty·(u0 − u), which divides two tiny
@@ -3589,6 +3865,10 @@ class PERMSolver:
                 (np.concatenate(vv), (np.concatenate(rr), np.concatenate(cc))), shape=self._K_global.shape)).tocsr()
             print(f"[PERM] bearing pads: {len(self._bearing_pads)} pads, {PERM_PAD_LENGTH:.2f} m along the span, "
                   f"{sum(len(p['nodes']) for p in self._bearing_pads)} soffit nodes")
+        if spring_blocks:                    # v33: elastic supports, k * w w^T per direction (after K_free: they are supports)
+            self._K_global = (self._K_global + self._spring_matrix(spring_blocks)).tocsr()
+            print(f"[PERM] elastic supports: {len(self._support_springs)} springs (nodes or pads)"
+                  + (f", {len(self._support_links)} link(s) between support nodes" if self._support_links else ""))
 
         # Track for diagnostics: how much physical force are we discarding/preserving?
         F_before = self._F_global.copy() if self._F_global is not None else None
@@ -3668,12 +3948,18 @@ class PERMSolver:
             print("[PERM Solver] Trying iterative solver (CG)...")
             u, info = spla.cg(self._K_global, self._F_global, rtol=1e-8, maxiter=10000)
             engine, resid = "SciPy CG (iterative)", float("nan")
+            _PERM_SOLVE_INFO.update(correction=None, accepted=(info == 0))
             if info != 0:
                 print(f"[PERM Solver] WARNING: CG did not converge (info={info})")
-        self._solve_engine = engine
+        self._solve_engine = engine; self._solve_residual = resid
+        self._solve_correction = _PERM_SOLVE_INFO.get("correction")
+        self._solve_ok = _PERM_SOLVE_INFO.get("accepted", True)
 
         t_solve = time.time() - t_solve_start
-        print(f"[PERM Solver] Solve complete: {t_solve:.2f}s  [{engine}; residual {resid:.1e}]")
+        print(f"[PERM Solver] Solve complete: {t_solve:.2f}s  [{engine}; residual {resid:.1e}"
+              + (f"; last correction {self._solve_correction:.1e} of u" if self._solve_correction is not None else "") + "]")
+        if not self._solve_ok:
+            print(f"[PERM Solver] WARNING: {PERM_NOT_SOLVED_MSG}")
 
         self.results.displacements = u.reshape((self.n_nodes, self.DOFS_PER_NODE))
         self.results.solve_time = t_solve
@@ -4735,6 +5021,11 @@ class PERMSolver:
 PERM_DOF_NAMES = ('ux', 'uy', 'uz', 'rx', 'ry', 'rz')
 
 
+def perm_support_springs(obj, suffix):
+    """v33: (kx, ky, kz, link) of an ELASTIC support group, N/m (0 when not set)."""
+    return tuple(max(float(obj.get(f"perm_support_{suffix}_{k}", 0.0) or 0.0), 0.0) for k in ("kx", "ky", "kz", "klink"))
+
+
 def perm_support_dofs(obj, suffix) -> List[str]:
     """DOFs fixed by a CUSTOM support group, in the order ux ... rz."""
     raw = str(obj.get(f"perm_support_{suffix}_dofs", "") or "")
@@ -5058,6 +5349,7 @@ def create_marker_objects(obj):
         'ROLLER_Y': (0.3,  0.85, 0.3,  1.0),  # green — roller along y
         'ROLLER_Z': (0.85, 0.5,  0.85, 1.0),  # pink — roller along z
         'CUSTOM':   (0.95, 0.55, 0.1,  1.0),  # orange — custom set of DOFs
+        'ELASTIC':  (0.55, 0.25, 0.85, 1.0),  # purple — springs (v33)
     }
     for gidx, (group_name, suffix, bc_type) in enumerate(support_groups):
         node_idx_set = get_group_vertex_indices(obj, group_name)
@@ -5069,7 +5361,7 @@ def create_marker_objects(obj):
         if bc_type == 'FIXED':
             shape_mesh = _make_bc_cube_mesh(
                 f"PERM_BCLock_{suffix}_mesh", bc_size * 1.2, color)
-        elif bc_type == 'PINNED':
+        elif bc_type in ('PINNED', 'ELASTIC'):
             shape_mesh = _make_bc_cone_mesh(
                 f"PERM_BCLock_{suffix}_mesh", bc_size * 1.5, color)
         elif bc_type in ('ROLLER_X', 'ROLLER_Y', 'ROLLER_Z'):
@@ -5623,8 +5915,9 @@ def _cleanup_group_props(obj, group_name):
         if pn_key in obj.keys(): del obj[pn_key]
     elif group_name.startswith("PERM_Support_"):
         suffix = group_name[len("PERM_Support_"):]
-        k = f"perm_support_{suffix}_type"
-        if k in obj.keys(): del obj[k]
+        for k in (f"perm_support_{suffix}_type", f"perm_support_{suffix}_dofs", f"perm_support_{suffix}_kx",
+                  f"perm_support_{suffix}_ky", f"perm_support_{suffix}_kz", f"perm_support_{suffix}_klink"):
+            if k in obj.keys(): del obj[k]
 
 
 class PERM_OT_ShowMarkers(bpy.types.Operator):
@@ -5830,8 +6123,19 @@ class PERM_OT_AssignBC(bpy.types.Operator):
             ('ROLLER_Z', "ROLLER Z (free in Z)", "Constrain ux, uy only"),
             ('CUSTOM', "CUSTOM (choose the DOFs)", "Constrain any set of the six degrees of freedom, e.g. a "
                                                    "symmetry plane with normal Y: uy, rx, rz"),
+            ('ELASTIC', "ELASTIC (springs)", "Springs to the ground along global X, Y, Z (N/m for each node, or each "
+                                             "bearing pad); rotations free. For elastomeric bearings"),
         ],
         default='PINNED')
+    # the springs of an ELASTIC restraint (global axes), N/m per node (per bearing pad when bearing pads are on)
+    k_x: bpy.props.FloatProperty(name="kx (N/m)", default=0.0, min=0.0, description="Spring along global X for each node "
+                                 "(each bearing pad when bearing pads are on); 0 = free")
+    k_y: bpy.props.FloatProperty(name="ky (N/m)", default=0.0, min=0.0, description="Spring along global Y; 0 = free")
+    k_z: bpy.props.FloatProperty(name="kz (N/m)", default=0.0, min=0.0, description="Spring along global Z; 0 = free")
+    k_link: bpy.props.FloatProperty(name="Link along X (N/m)", default=0.0, min=0.0,
+                                    description="Spring along global X between the nodes (pads) of this restraint, in "
+                                                "order across the span: an end diaphragm tying the girder ends together. "
+                                                "0 = none")
     # the DOFs of a CUSTOM restraint (global axes)
     fix_ux: bpy.props.BoolProperty(name="ux", default=False, description="Fix the translation along global X")
     fix_uy: bpy.props.BoolProperty(name="uy", default=False, description="Fix the translation along global Y")
@@ -5852,6 +6156,10 @@ class PERM_OT_AssignBC(bpy.types.Operator):
             row = layout.row(align=True)
             for d in ("rx", "ry", "rz"):
                 row.prop(self, "fix_" + d, toggle=True)
+        elif self.bc_type == 'ELASTIC':
+            layout.label(text="Springs per node / bearing pad (global axes, 0 = free):")
+            for k in ("k_x", "k_y", "k_z", "k_link"):
+                layout.prop(self, k)
 
     def invoke(self, context, event):
         obj = context.active_object
@@ -5886,6 +6194,9 @@ class PERM_OT_AssignBC(bpy.types.Operator):
         if self.bc_type == 'CUSTOM' and not _dofs:
             self.report({'ERROR'}, "CUSTOM restraint: tick at least one degree of freedom")
             return {'CANCELLED'}
+        if self.bc_type == 'ELASTIC' and not (self.k_x > 0 or self.k_y > 0 or self.k_z > 0):
+            self.report({'ERROR'}, "ELASTIC restraint: give at least one spring stiffness above 0")
+            return {'CANCELLED'}
         bpy.ops.object.mode_set(mode='OBJECT')
         selected = [v.index for v in obj.data.vertices if v.select]
         if not selected:
@@ -5909,6 +6220,11 @@ class PERM_OT_AssignBC(bpy.types.Operator):
             obj[f"perm_support_{name}_dofs"] = ",".join(_dofs)
         elif f"perm_support_{name}_dofs" in obj.keys():
             del obj[f"perm_support_{name}_dofs"]
+        for _k, _v in (("kx", self.k_x), ("ky", self.k_y), ("kz", self.k_z), ("klink", self.k_link)):
+            if self.bc_type == 'ELASTIC':
+                obj[f"perm_support_{name}_{_k}"] = float(_v)
+            elif f"perm_support_{name}_{_k}" in obj.keys():
+                del obj[f"perm_support_{name}_{_k}"]
         bpy.ops.object.mode_set(mode='EDIT')
         # Auto-refresh markers
         bpy.ops.object.mode_set(mode='OBJECT')
@@ -8650,6 +8966,7 @@ class PERM_OT_RunSolver(bpy.types.Operator):
             # ── COLLECT SUPPORTS (all named + legacy if present) ──
             support_groups_to_apply = []   # list of (node_set_name, BCType)
             _custom_dofs = {}              # node set of a CUSTOM support -> the DOFs it fixes
+            _elastic_k = {}                # v33: node set of an ELASTIC support -> (kx, ky, kz, link) N/m
             if has_legacy_sup:
                 vg_s = obj.vertex_groups["PERM_Supports"]
                 sup_ids = set()
@@ -8675,6 +8992,8 @@ class PERM_OT_RunSolver(bpy.types.Operator):
                 support_groups_to_apply.append((node_set_name, bc_type))
                 if bc_type == 'CUSTOM':
                     _custom_dofs[node_set_name] = perm_support_dofs(obj, suffix)
+                if bc_type == 'ELASTIC':
+                    _elastic_k[node_set_name] = perm_support_springs(obj, suffix)
 
             # ── COLLECT LOADS (all named + legacy if present) ──
             # Each entry: dict with keys node_set_name, fx, fy, fz, and optional per_node
@@ -9051,6 +9370,7 @@ class PERM_OT_RunSolver(bpy.types.Operator):
                             elem.rebar_ratio   = float(getattr(sec_pg, 'rebar_ratio', 0.0))
                             elem.rebar_cover   = float(getattr(sec_pg, 'rebar_cover', 0.0))
                             elem.steel_modulus = float(getattr(sec_pg, 'steel_modulus', 0.0))
+                            elem.section_name  = str(sec_name)
                             applied[sec_name] = sec_t
                             _sec_assigned.add(eid)
                             n_assigned += 1
@@ -9257,6 +9577,14 @@ class PERM_OT_RunSolver(bpy.types.Operator):
                     solver.add_boundary_condition(f"Support_{node_set_name}", BCType.CUSTOM, node_set_name,
                                                   prescribed_values={d: 0.0 for d in _d})
                     continue
+                if bc_type_str == 'ELASTIC':              # v33: springs (N/m per node or bearing pad)
+                    _k = _elastic_k.get(node_set_name) or (0.0, 0.0, 0.0, 0.0)
+                    if not any(_k[:3]):
+                        self.report({'WARNING'}, f"Restraint '{node_set_name.replace('support_', '')}' is ELASTIC "
+                                                 "with no spring stiffness - it restrains nothing")
+                    solver.add_boundary_condition(f"Support_{node_set_name}", BCType.ELASTIC, node_set_name,
+                                                  springs=_k[:3], link=_k[3])
+                    continue
                 if bc_type_str not in bc_map:
                     raise ValueError(f"Restraint '{node_set_name.replace('support_', '')}' has the unknown type "
                                      f"'{bc_type_str}'. Assign it again in the panel")
@@ -9382,6 +9710,10 @@ class PERM_OT_RunSolver(bpy.types.Operator):
                 self.report({'INFO'},
                     f"PERM: '{obj.name}' solved - max disp={results.max_displacement*1000:.3f}mm, "
                     f"VM={results.max_von_mises/1e6:.3f}MPa")
+                if not getattr(solver, '_solve_ok', True):                 # v41
+                    self.report({'WARNING'}, PERM_NOT_SOLVED_MSG)
+                if PERM_RL_NOTE and not getattr(solver, '_rl_layout', None):
+                    self.report({'WARNING'}, f"{PERM_RL_NOT_USED_MSG}: {PERM_RL_NOTE}")
 
         except Exception as e:
             self.report({'ERROR'}, f"PERM Error: {str(e)}")
@@ -10273,7 +10605,7 @@ def _perm_check_supports(solver, groups) -> None:
         label = name.replace("support_", "")
         print(f"   {label:<10} {bc:<9} {len(ids):5d} nodes | along {axn}: {lo:+.3f} … {hi:+.3f} m "
               f"(length {hi - lo:.3f} m)")
-        if frees_axis.get(bc) == ax:
+        if frees_axis.get(bc) == ax or bc == 'ELASTIC':      # v33: a spring lets the girder lengthen (with a force)
             any_slides = True
         if bc == 'FIXED':
             print(f"   ⚠ {label}: FIXED clamps all rotations. Bridge bearings do not - "
@@ -11198,13 +11530,17 @@ def _perm_model_dict(solver, obj, include_results: bool) -> dict:
         ids = sorted(int(n) for n in conv.node_sets.get(bc.node_set, set()) if n in solver.node_id_to_index)
         data['supports'].append({'name': bc.node_set.replace("support_", ""), 'type': bc.bc_type.name,
                                  'fixed_dofs': [solver.DOF_NAMES[d] for d in dofs], 'nodes': ids})
+        if bc.bc_type == BCType.ELASTIC:         # v33
+            data['supports'][-1].update(springs_N_per_m={'kx': float(bc.springs[0]), 'ky': float(bc.springs[1]),
+                                                         'kz': float(bc.springs[2])}, link_x_N_per_m=float(bc.link))
     pads = getattr(solver, '_bearing_pads', None) or []
     if pads:
         data['bearing_pads'] = [{'group': str(pd['group']).replace("support_", ""), 'support_node': int(pd['node']),
                                  'nodes': [int(i2n[int(k)]) for k in pd['nodes']],
                                  'weights': [float(w) for w in pd['weights']]} for pd in pads]
         data['bearing_pads_note'] = ("each pad restrains the weighted mean displacement of its nodes in the "
-                                     "support's fixed directions (not every node)")
+                                     "support's fixed directions (not every node); an ELASTIC support's pad has "
+                                     "springs on that mean displacement instead")
     # every load case as the nodal forces it puts into the force vector (patch spreading included)
     import io, contextlib
     F_saved = solver._F_global
@@ -12077,7 +12413,7 @@ class PERM_OT_ClearThicknessPreview(bpy.types.Operator):
 # COLOUR SCALES, LEGEND, RESULTS REPORT
 # ─────────────────────────────────────────────────────────────────────────────
 _PERM_LEGEND_HANDLE = None
-PERM_VERSION = "v32"
+PERM_VERSION = "v41"
 
 # Switches of the connection details. They are module values that every analysis sets from the scene options
 # (_perm_apply_scene_options); what is written here is the state of a new model: everything off.
@@ -12109,6 +12445,360 @@ PERM_CONN_PENALTY = 1.0e4         # joint links: x the largest diagonal stiffnes
 PERM_CONN_LINE_TOL = 0.02         # a hinge joint is a LINE when every node lies within this share of its length (min 2 mm)
 
 PERM_CONN_ROT_WARN = 0.02         # rad: a pinned / hinged joint that turns more than this is reported as a possible mechanism
+
+
+# ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# REINFORCEMENT LAYOUT: concrete shells with bars and strands at their own heights, linear elastic
+# ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+# Rules in a text block (JSON) say which steel lies where: by material, direction and depth, or as lines at given heights
+# above the soffit of a girder. Each concrete QUAD4 of the named materials gets the section
+#     [A B; B D] = concrete (t, t^3/12) + sum over the bars  A_s E_s [1 z; z z^2] n n^T ,   n = (cos^2, sin^2, sin cos)
+# in place of the smeared rebar ratio of its Cross-Section. The element is PERM's QUAD4 (QM6 membrane with drilling, MITC4
+# bending and shear, flat element linked to warped or offset nodes), vectorised over the elements. The concrete that a bar
+# displaces is not subtracted.
+PERM_RL_RULES = None              # the scene's rules (dict) when the option is on, else None; set at every analysis
+PERM_RL_NOTE = ""
+PERM_RL_NOT_USED_MSG = "The reinforcement layout is switched on but was NOT used"
+PERM_RL_TEXT = "PERM_reinforcement.json"
+PERM_RL_GP = 1.0 / math.sqrt(3.0)
+PERM_RL_GPTS = np.array([(-PERM_RL_GP, -PERM_RL_GP), (PERM_RL_GP, -PERM_RL_GP), (PERM_RL_GP, PERM_RL_GP), (-PERM_RL_GP, PERM_RL_GP)])
+PERM_RL_DRILL = 0.1               # drilling penalty / G, as in the plain QUAD4
+# local 24-vector of the element (node by node: ux, uy, uz, thx, thy, thz) -> [(u, v, thz) x 4, (w, thx, thy) x 4]
+PERM_RL_ORDER = np.array([6 * i + k for i in range(4) for k in (0, 1, 5)] + [6 * i + k for i in range(4) for k in (2, 3, 4)])
+PERM_RL_EXAMPLE = {
+    "note": "Example with assumed values: wire mesh in the flange and the stem of a concrete girder, three strands and an end bar. "
+            "Put in those of your structure. Units: m, Pa.",
+    "concrete": {"materials": ["deck", "web"]},
+    "steels": {"bars": {"type": "rebar", "Es": 200e9}, "strand": {"type": "strand", "Ep": 196.5e9}},
+    "girder": {"materials": ["web"], "flange_thickness": 0.10},
+    "bars": [
+        {"name": "flange mesh along the span", "steel": "bars", "materials": ["deck"], "direction": "span",
+         "area_per_m": 254.0e-6, "depth": "flange_mid"},
+        {"name": "flange mesh across", "steel": "bars", "materials": ["deck"], "direction": "across",
+         "area_per_m": 254.0e-6, "depth": "flange_mid"},
+        {"name": "stem mesh, vertical", "steel": "bars", "materials": ["web"], "direction": "vertical",
+         "area_per_m": 127.0e-6, "depth": 0.0},
+        {"name": "stem mesh, horizontal", "steel": "bars", "materials": ["web"], "direction": "span",
+         "area_per_m": 84.7e-6, "depth": 0.0},
+        {"name": "strands", "steel": "strand", "materials": ["web"], "direction": "span", "lines": True,
+         "heights": [0.0508, 0.1016, 0.1524], "area": 98.7e-6, "band": 0.0508},
+        {"name": "end bars", "steel": "bars", "materials": ["web"], "direction": "span", "lines": True,
+         "heights": [0.0508], "area": 71.0e-6, "band": 0.0508, "end_length": 1.5}]}
+
+
+def _perm_rl_rules_from_scene(scn):
+    """The rules of the scene: the JSON text block named in the panel (8b), or None. PERM_RL_NOTE: '' when the option is off, else
+    the name of the text block, or why it cannot be used."""
+    g = globals(); g['PERM_RL_NOTE'] = ""
+    if not bool(getattr(scn, "perm_opt_reinf_layout", False)):
+        return None
+    name = str(getattr(scn, "perm_opt_reinf_text", PERM_RL_TEXT) or PERM_RL_TEXT)
+    txt = bpy.data.texts.get(name); rules = None
+    if txt is None:
+        g['PERM_RL_NOTE'] = f"there is no text block '{name}'"
+    else:
+        try:
+            rules = json.loads(txt.as_string())
+        except Exception as e:
+            g['PERM_RL_NOTE'] = f"the text block '{name}' is not valid JSON ({e})"
+        else:
+            miss = [k for k in ("concrete", "steels", "bars", "girder") if not isinstance(rules, dict) or k not in rules]
+            if miss:
+                rules = None; g['PERM_RL_NOTE'] = f"the text block '{name}' has no entry " + ", ".join(f"'{k}'" for k in miss)
+    if rules is None:
+        print(f"[PERM] {PERM_RL_NOT_USED_MSG}: {PERM_RL_NOTE}")
+        return None
+    g['PERM_RL_NOTE'] = name
+    return rules
+
+
+def perm_rl_quad_N(xi, eta):
+    return 0.25 * np.array([(1 - xi) * (1 - eta), (1 + xi) * (1 - eta), (1 + xi) * (1 + eta), (1 - xi) * (1 + eta)])
+
+
+def perm_rl_quad_dN(xi, eta):
+    return 0.25 * np.array([[-(1 - eta), (1 - eta), (1 + eta), -(1 + eta)],
+                            [-(1 - xi), -(1 + xi), (1 + xi), (1 - xi)]])
+
+
+def perm_rl_local_frames(X):
+    """Vectorised PERMSolver._compute_local_system for quads. X (E,4,3) -> T (E,3,3) (columns ex, ey, ez), local (E,4,3)."""
+    p0 = X[:, 0]
+    ex = X[:, 1] - p0
+    n = np.linalg.norm(ex, axis=1)
+    ex = np.where(n[:, None] < 1e-15, np.array([1.0, 0.0, 0.0]), ex / np.maximum(n, 1e-300)[:, None])
+    ez = np.cross(ex, X[:, 2] - p0)
+    n = np.linalg.norm(ez, axis=1)
+    ez = np.where(n[:, None] < 1e-15, np.array([0.0, 0.0, 1.0]), ez / np.maximum(n, 1e-300)[:, None])
+    nd = np.cross(X[:, 2] - X[:, 0], X[:, 3] - X[:, 1])
+    ndl = np.linalg.norm(nd, axis=1)
+    ok = ndl > 1e-15
+    ez = np.where(ok[:, None], nd / np.maximum(ndl, 1e-300)[:, None], ez)
+    ex2 = ex - np.einsum('ij,ij->i', ex, ez)[:, None] * ez
+    exn = np.linalg.norm(ex2, axis=1)
+    alt = np.cross(ez, np.where((np.abs(ez[:, 0]) < 0.9)[:, None], np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])))
+    ex2 = np.where((exn > 1e-15)[:, None], ex2 / np.maximum(exn, 1e-300)[:, None], alt)
+    ex2 = ex2 / np.linalg.norm(ex2, axis=1)[:, None]
+    ex = np.where(ok[:, None], ex2, ex)
+    ey = np.cross(ez, ex)
+    eyl = np.linalg.norm(ey, axis=1)
+    ey = np.where((eyl > 1e-15)[:, None], ey / np.maximum(eyl, 1e-300)[:, None], ey)
+    T = np.stack([ex, ey, ez], axis=2)
+    local = np.einsum('eni,eij->enj', X - p0[:, None, :], T)
+    return T, local
+
+
+def perm_rl_quad_operators(local):
+    """B operators at the 2x2 Gauss points (PERM's QM6 + drilling and MITC4), local (E,4,3).
+    Returns dict of arrays: Bu (E,4,3,12) over [u,v,thz]x4, Ba (E,4,3,4), bq (E,4,12), ba (E,4,4), Bb (E,4,3,12) and
+    Bs (E,4,2,12) over [w,thx,thy]x4, jw (E,4), inc (E,) bool."""
+    E = local.shape[0]
+    xy = local[:, :, :2]
+    dN0 = perm_rl_quad_dN(0.0, 0.0)
+    J0 = np.einsum('ij,ejk->eik', dN0, xy)
+    detJ0 = J0[:, 0, 0] * J0[:, 1, 1] - J0[:, 0, 1] * J0[:, 1, 0]
+    inc = np.abs(detJ0) > 1e-20
+    J0s = np.where(inc[:, None, None], J0, np.eye(2))
+    J0inv = np.linalg.inv(J0s)
+    # MITC4 tying rows
+    def tie_row(xi_tp, eta_tp, comp):
+        dNn = perm_rl_quad_dN(xi_tp, eta_tp); Nv = perm_rl_quad_N(xi_tp, eta_tp)
+        J = np.einsum('ij,ejk->eik', dNn, xy)
+        g = J[:, 0, :] if comp == 'xi' else J[:, 1, :]
+        row = np.zeros((E, 12))
+        row[:, 0::3] = dNn[0] if comp == 'xi' else dNn[1]
+        row[:, 1::3] = -Nv[None, :] * g[:, 1:2]
+        row[:, 2::3] = Nv[None, :] * g[:, 0:1]
+        return row
+    tA = tie_row(0.0, -1.0, 'xi'); tC = tie_row(0.0, 1.0, 'xi'); tB = tie_row(1.0, 0.0, 'eta'); tD = tie_row(-1.0, 0.0, 'eta')
+    Bu = np.zeros((E, 4, 3, 12)); Ba = np.zeros((E, 4, 3, 4)); bq = np.zeros((E, 4, 12)); ba = np.zeros((E, 4, 4))
+    Bb = np.zeros((E, 4, 3, 12)); Bs = np.zeros((E, 4, 2, 12)); jw = np.zeros((E, 4))
+    for g, (xi, eta) in enumerate(PERM_RL_GPTS):
+        dN = perm_rl_quad_dN(xi, eta); N = perm_rl_quad_N(xi, eta)
+        J = np.einsum('ij,ejk->eik', dN, xy)
+        detJ = J[:, 0, 0] * J[:, 1, 1] - J[:, 0, 1] * J[:, 1, 0]
+        ok = np.abs(detJ) > 1e-20
+        Js = np.where(ok[:, None, None], J, np.eye(2))
+        Jinv = np.linalg.inv(Js)
+        dNp = np.einsum('eij,jk->eik', Jinv, dN)          # (E,2,4)
+        Bu[:, g, 0, 0::3] = dNp[:, 0]; Bu[:, g, 1, 1::3] = dNp[:, 1]
+        Bu[:, g, 2, 0::3] = dNp[:, 1]; Bu[:, g, 2, 1::3] = dNp[:, 0]
+        bq[:, g, 0::3] = 0.5 * dNp[:, 1]; bq[:, g, 1::3] = -0.5 * dNp[:, 0]; bq[:, g, 2::3] = N[None, :]
+        ratio = np.where(ok, detJ0 / np.where(ok, detJ, 1.0), 0.0)
+        dNi = ratio[:, None, None] * np.einsum('eij,jk->eik', J0inv, np.diag([-2.0 * xi, -2.0 * eta]))
+        dNi = np.where(inc[:, None, None], dNi, 0.0)
+        for m in range(2):
+            Ba[:, g, 0, 2 * m] = dNi[:, 0, m]; Ba[:, g, 1, 2 * m + 1] = dNi[:, 1, m]
+            Ba[:, g, 2, 2 * m] = dNi[:, 1, m]; Ba[:, g, 2, 2 * m + 1] = dNi[:, 0, m]
+            ba[:, g, 2 * m] = 0.5 * dNi[:, 1, m]; ba[:, g, 2 * m + 1] = -0.5 * dNi[:, 0, m]
+        Bb[:, g, 0, 2::3] = dNp[:, 0]; Bb[:, g, 1, 1::3] = -dNp[:, 1]
+        Bb[:, g, 2, 2::3] = dNp[:, 1]; Bb[:, g, 2, 1::3] = -dNp[:, 0]
+        Bxi = 0.5 * (1 - eta) * tA + 0.5 * (1 + eta) * tC
+        Beta = 0.5 * (1 - xi) * tD + 0.5 * (1 + xi) * tB
+        Bs[:, g] = np.einsum('eij,ejk->eik', Jinv, np.stack([Bxi, Beta], axis=1))
+        jw[:, g] = np.where(ok, np.abs(detJ), 0.0)
+    return dict(Bu=Bu, Ba=Ba, bq=bq, ba=ba, Bb=Bb, Bs=Bs, jw=jw, inc=inc)
+
+
+def perm_rl_offset_vectors(T, local, offset):
+    """d_i (E,4,3): node i is linked to the flat mid-surface point x_i + d_i (shell offset and warping), as PERM."""
+    z = local[:, :, 2]
+    dz = offset[:, None] - (z - z.mean(axis=1, keepdims=True))
+    dz = np.where(np.abs(dz).max(axis=1, keepdims=True) < 1e-12, 0.0, dz)
+    return dz[:, :, None] * T[:, None, :, 2]
+
+
+def perm_rl_strand_modulus(eps0, Ep, fpu, d, lt):
+    """Tangent modulus of a prestressed strand at its initial strain eps0, from the power formula for low-relaxation strand
+    (Q = 0.031, K = 1.04, R = 7.36, fpy = 0.9 fpu). d: distance to the end of the girder; within the transfer length lt the
+    strand is not yet anchored and is given next to no stiffness."""
+    x = Ep * float(eps0) / (1.04 * 0.9 * fpu)
+    f = 0.031 + 0.969 / (1.0 + x ** 7.36) ** (1.0 / 7.36)
+    if Ep * float(eps0) * f >= fpu:
+        return np.full(np.shape(d), 1e-4 * Ep)
+    E = Ep * (f - 0.969 * (1.0 + x ** 7.36) ** (-1.0 / 7.36 - 1.0) * x ** 7.36)
+    return np.where(np.asarray(d) < lt, 1e-4 * Ep, E)
+
+
+def perm_rl_layout(P, quads, mat_names, t, off, ax, rules, log=print):
+    """Per-element smeared bars from the rules. P (n,3) nodes, quads (E,4), mat_names (E,) str, t, off (E,), ax span
+    axis (3,). Returns per element and bar entry: A (area per width), z (height in the shell), c, s (direction in the
+    element plane), and Eb (E,4,nb), the modulus of the bar at the four Gauss points."""
+    Ne = len(quads); X = P[quads]
+    T, local = perm_rl_local_frames(X)
+    ex, ey, ez = T[:, :, 0], T[:, :, 1], T[:, :, 2]
+    cen = X.mean(1) + off[:, None] * ez
+    ax = np.asarray(ax, float); ax = ax / np.linalg.norm(ax); ac = np.cross([0.0, 0.0, 1.0], ax)
+    conc_m = set(rules["concrete"]["materials"])
+    is_conc = np.array([m in conc_m for m in mat_names])
+    gird = np.array([m in set(rules["girder"]["materials"]) for m in mat_names])
+    if not gird.any():
+        if any(b.get("lines") for b in rules["bars"]):
+            raise RuntimeError("reinforcement rules: no concrete shell has a material of 'girder' (" + ", ".join(rules["girder"]["materials"])
+                               + "); the lines of bars are measured from its soffit")
+        gird = is_conc
+    sP = P @ ax
+    s0 = sP[np.unique(quads[gird])].min(); s1 = sP[np.unique(quads[gird])].max()
+    Lg = s1 - s0
+    s_c = cen @ ax - s0; y_c = cen @ ac
+    Ng = np.array([perm_rl_quad_N(xi, eta) for xi, eta in PERM_RL_GPTS])
+    gp = np.einsum('gn,enk->egk', Ng, X)                                 # Gauss point positions (node surface)
+    s_gp = gp @ ax - s0
+    bars = rules["bars"]; nb = len(bars)
+    A = np.zeros((Ne, nb)); z = np.zeros((Ne, nb)); c = np.ones((Ne, nb)); s = np.zeros((Ne, nb))
+    Eb = np.zeros((Ne, 4, nb)); rep = []
+    # deck top surface (node surface of up-facing concrete with downward offset) for the flange mid-depth
+    hf = rules["girder"]["flange_thickness"]
+    from scipy.spatial import cKDTree
+    top = is_conc & (ez[:, 2] > 0.85) & (off * ez[:, 2] < 0)
+    topc = X[top].mean(1)
+    tree_top = cKDTree(np.c_[topc @ ax, topc @ ac]) if top.any() else None
+    def deck_top_at(sv, yv):
+        dd, ii = tree_top.query(np.c_[sv, yv], k=6, distance_upper_bound=0.08)
+        zz = np.where(np.isfinite(dd), topc[np.minimum(ii, len(topc) - 1), 2], -np.inf)
+        return zz.max(1)
+    # stem soffit profile per stem (girder elements' lowest nodes in 0.05 m bins of s)
+    # stems = groups of girder nodes separated across the span by gaps > 0.25 m (one web: a T-beam; two: a double tee)
+    gn = np.unique(quads[gird]); gy = P[gn] @ ac
+    gys = np.sort(gy); gap = np.where(np.diff(gys) > 0.25)[0]
+    edges = np.r_[gys[0] - 1.0, 0.5 * (gys[gap] + gys[gap + 1]), gys[-1] + 1.0]
+    stems = []
+    for lo_, hi_ in zip(edges[:-1], edges[1:]):
+        sel = gn[(gy > lo_) & (gy <= hi_)]
+        bins = np.floor((P[sel] @ ax - s0) / 0.05).astype(int)
+        zmin = {}
+        for b_, zz in zip(bins, P[sel, 2]):
+            zmin[b_] = min(zmin.get(b_, np.inf), zz)
+        kb = np.array(sorted(zmin)); stems.append((np.mean(P[sel] @ ac), kb * 0.05 + 0.025, np.array([zmin[k_] for k_ in kb])))
+    stem_y = np.array([st_[0] for st_ in stems])
+    def soffit(sv, yv):
+        out = np.empty(len(sv))
+        for i, (sv_, yv_) in enumerate(zip(sv, yv)):
+            st = stems[int(np.argmin(np.abs(stem_y - yv_)))]
+            out[i] = np.interp(sv_, st[1], st[2])
+        return out
+    def dir_local(g):
+        cc = ex @ g; ss = ey @ g; nrm = np.sqrt(cc ** 2 + ss ** 2)
+        return cc / np.maximum(nrm, 1e-12), ss / np.maximum(nrm, 1e-12), nrm
+    dirs = {"span": ax, "across": ac, "vertical": np.array([0.0, 0.0, 1.0])}
+    for j, b in enumerate(bars):
+        sel = np.array([m in set(b["materials"]) for m in mat_names])
+        cc, ss, nrm = dir_local(dirs[b["direction"]])
+        st = rules["steels"][b["steel"]]
+        Eb[:, :, j] = float(st["Es"] if st["type"] == "rebar" else st["Ep"])
+        if not b.get("lines"):
+            sel = sel & (nrm > 0.5)                                       # the direction lies in the element plane
+            if b["depth"] == "flange_mid" and top.any():
+                zb = deck_top_at(s_c + s0, y_c) - 0.5 * hf                # global z of the flange mid-depth
+                half = 0.5 * t * np.abs(ez[:, 2])
+                dist = np.maximum(np.abs(zb - cen[:, 2]) - half, 0.0)     # distance of the bar outside the element
+                zl = np.clip((zb - cen[:, 2]) * ez[:, 2], -0.5 * t, 0.5 * t)
+                # share between the layers through the depth: elements whose distance is the smallest at their place
+                idx = np.where(sel & np.isfinite(zb))[0]
+                tr = cKDTree(np.c_[s_c[idx], y_c[idx]])
+                w = np.zeros(len(idx))
+                nb_ = tr.query_ball_point(np.c_[s_c[idx], y_c[idx]], r=0.03)
+                for k_, nbr in enumerate(nb_):
+                    nbr = np.asarray(nbr)
+                    dmin = dist[idx[nbr]].min()
+                    if dist[idx[k_]] > dmin + 0.001:
+                        continue
+                    best = nbr[dist[idx[nbr]] <= dmin + 0.001]
+                    n_lay = len(np.unique(np.round(cen[idx[best], 2] - cen[idx[k_], 2], 2) // 0.02))
+                    w[k_] = 1.0 / max(n_lay, 1)
+                A[idx, j] = b["area_per_m"] * w; z[idx, j] = zl[idx]
+            else:
+                idx = np.where(sel)[0]
+                A[idx, j] = b["area_per_m"]; z[idx, j] = 0.0 if b["depth"] == "flange_mid" else float(b["depth"])     # flange drawn at mid-depth: 0
+            c[:, j] = cc; s[:, j] = ss
+            rep.append(f"{b['name']}: {int((A[:, j] > 0).sum())} elements, {b['area_per_m']*1e6:.1f} mm2/m")
+        else:
+            sel = sel & (nrm > 0.5)
+            idx = np.where(sel)[0]
+            zn = X[idx][:, :, 2]; zlo, zhi = zn.min(1), zn.max(1)
+            Aj = np.zeros(len(idx))
+            band = float(b.get("band", 0.0))
+            # area share of each element inside the band of every line (ns x ns sample points per element, heights
+            # measured from the local soffit; ns >= 6 and fine enough for the band: ~12 samples per element height
+            # per band width): steel volume = (area / band) x element area in the band, so that the steel crossing
+            # any section equals the given area, also on skewed or warped elements
+            wb = band if band > 0 else 0.02
+            ns = int(np.clip(np.ceil(12.0 * np.median(zhi - zlo) / wb), 6, 48)) if len(idx) else 6
+            g6 = (np.arange(ns) + 0.5) / ns * 2 - 1
+            Xe = X[idx]
+            fr = {}
+            for hgt in b["heights"]:
+                fr[hgt] = np.zeros(len(idx))
+            for xi in g6:
+                for eta in g6:
+                    pt = np.einsum('n,enk->ek', perm_rl_quad_N(xi, eta), Xe)
+                    hz = pt[:, 2] - soffit(pt @ ax - s0, pt @ ac)
+                    for hgt in b["heights"]:
+                        w = band if band > 0 else 0.02
+                        fr[hgt] += (np.abs(hz - hgt) <= w / 2) / float(ns * ns)
+            for hgt in b["heights"]:
+                w = band if band > 0 else 0.02
+                Aj += b["area"] / w * fr[hgt]
+            if "end_length" in b:
+                dend = np.minimum(s_c[idx], Lg - s_c[idx])
+                Aj[dend > b["end_length"]] = 0.0
+            A[idx, j] = Aj; z[idx, j] = 0.0; c[:, j] = cc; s[:, j] = ss
+            if st["type"] == "strand" and b.get("eps0"):          # prestressed strand: tangent modulus at its initial strain
+                d = np.clip(np.minimum(s_gp[idx], Lg - s_gp[idx]), 0.0, None)
+                Eb[idx, :, j] = perm_rl_strand_modulus(b["eps0"], st["Ep"], st["fpu"], d, b.get("transfer_length", 0.0))
+            hit_el = int((Aj > 0).sum())
+            rep.append(f"{b['name']}: {hit_el} elements (lines at {', '.join(f'{h*1e3:.1f}' for h in b['heights'])} mm above the soffit"
+                       + (f", each spread over a {band*1e3:.1f} mm band)" if band > 0 else ")"))
+    for line in rep:
+        log("[PERM] reinforcement layout, " + line)
+    return dict(A=A, z=z, c=c, s=s, Eb=Eb)
+
+
+def perm_rl_stiffness(X, t, off, E, nu, A, z, c, s, Eb):
+    """Stiffness (n,24,24), global axes, of n layered QUAD4 shells. X (n,4,3) nodes; t, off, E, nu (n,) thickness, offset and
+    concrete; A, z, c, s (n,nb) bars per element, Eb (n,4,nb) their moduli at the Gauss points."""
+    n = len(X); T, local = perm_rl_local_frames(X); op = perm_rl_quad_operators(local); jw = op['jw']
+    d = perm_rl_offset_vectors(T, local, off)
+    G = E / (2.0 * (1.0 + nu)); D0 = np.zeros((n, 3, 3)); f = E / (1.0 - nu ** 2)
+    D0[:, 0, 0] = D0[:, 1, 1] = f; D0[:, 0, 1] = D0[:, 1, 0] = f * nu; D0[:, 2, 2] = G
+    m = np.stack([c * c, s * s, c * s], axis=-1); mm = np.einsum('ebi,ebj->ebij', m, m); K = A[:, None, :] * Eb
+    C = np.zeros((n, 4, 6, 6))
+    C[:, :, :3, :3] = (t[:, None, None] * D0)[:, None] + np.einsum('egb,ebij->egij', K, mm)
+    C[:, :, :3, 3:] = np.einsum('egb,ebij->egij', K * z[:, None, :], mm); C[:, :, 3:, :3] = C[:, :, :3, 3:]
+    C[:, :, 3:, 3:] = (t[:, None, None] ** 3 / 12.0 * D0)[:, None] + np.einsum('egb,ebij->egij', K * z[:, None, :] ** 2, mm)
+    tr = lambda M: np.swapaxes(M, -1, -2); W = jw[:, :, None, None]; inc = op['inc'][:, None, None]
+    gw = (PERM_RL_DRILL * G * t)[:, None] * jw                                  # drilling penalty
+    Bq = np.zeros((n, 4, 6, 24)); Bq[:, :, :3, :12] = op['Bu']; Bq[:, :, 3:, 12:] = op['Bb']
+    Kqq = (np.matmul(tr(Bq), np.matmul(C, Bq)) * W).sum(1)
+    Kqq[:, :12, :12] += np.einsum('eg,egi,egj->eij', gw, op['bq'], op['bq'], optimize=True)
+    Kqq[:, 12:, 12:] += (np.matmul(tr(op['Bs']), op['Bs']) * W * (5.0 / 6.0 * G * t)[:, None, None, None]).sum(1)
+    CA = np.matmul(C[:, :, :, :3], op['Ba'])                                    # incompatible modes, condensed out
+    Kaa = (np.matmul(tr(op['Ba']), CA[:, :, :3]) * W).sum(1) + np.einsum('eg,egi,egj->eij', gw, op['ba'], op['ba'], optimize=True)
+    Kaa = np.where(inc, Kaa, np.eye(4)); Kqa = (np.matmul(tr(Bq), CA) * W).sum(1)
+    Kqa[:, :12] += np.einsum('eg,egi,egj->eij', gw, op['bq'], op['ba'], optimize=True)
+    Kqa = np.where(inc, Kqa, 0.0); Kqq -= np.matmul(Kqa, np.linalg.solve(Kaa, tr(Kqa)))
+    K6 = np.zeros((n, 24, 24)); K6[:, PERM_RL_ORDER[:, None], PERM_RL_ORDER[None, :]] = Kqq
+    R = np.zeros((n, 24, 24)); Tt = tr(T)                                       # node DOFs -> element DOFs (offset, warping)
+    for i in range(4):
+        S = np.zeros((n, 3, 3)); x, y, w = d[:, i, 0], d[:, i, 1], d[:, i, 2]
+        S[:, 0, 1] = -w; S[:, 0, 2] = y; S[:, 1, 0] = w; S[:, 1, 2] = -x; S[:, 2, 0] = -y; S[:, 2, 1] = x
+        k = 6 * i; R[:, k:k + 3, k:k + 3] = Tt; R[:, k:k + 3, k + 3:k + 6] = -np.matmul(Tt, S); R[:, k + 3:k + 6, k + 3:k + 6] = Tt
+    return np.matmul(tr(R), np.matmul(K6, R))
+
+
+class PERM_OT_ReinforcementRules(bpy.types.Operator):
+    """Write an example of the reinforcement rules (assumed values) into the text block named in the panel; edit it in Blender's Text Editor"""
+    bl_idname = "perm.reinforcement_rules"
+    bl_label = "Default rules"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        name = context.scene.perm_opt_reinf_text or PERM_RL_TEXT
+        txt = bpy.data.texts.get(name) or bpy.data.texts.new(name)
+        txt.clear(); txt.write(json.dumps(PERM_RL_EXAMPLE, indent=1))
+        context.scene.perm_opt_reinf_text = txt.name
+        self.report({'INFO'}, f"PERM: rules written to the text block '{txt.name}'. The values are assumed: put in those of your structure")
+        return {'FINISHED'}
 
 
 # ── detail options of the scene ────────────────────────────────────────────────────────────────
@@ -12159,6 +12849,7 @@ def _perm_apply_scene_options(scn) -> Dict[str, object]:
     g['PERM_TIE_MAX_RISE'] = _perm_r6(val("perm_opt_tie_max_rise"))
     g['PERM_LOCAL_ZONE_R'] = max(0.0, _perm_r6(getattr(scn, "perm_opt_local_zone", 0.0)))
     g['PERM_GIRDER_CHECKS'] = bool(val("perm_opt_girder_checks"))
+    g['PERM_RL_RULES'] = _perm_rl_rules_from_scene(scn)
     return _perm_options_dict()
 
 
@@ -12170,7 +12861,7 @@ def _perm_options_dict() -> Dict[str, object]:
                 plate_thickness_m=PERM_PLATE_THICKNESS, plate_E_Pa=PERM_PLATE_E, plate_nu=PERM_PLATE_NU,
                 plate_density_kg_m3=PERM_PLATE_DENSITY,
                 layer_ties=PERM_TIE_OVERHANG, tie_max_plan_m=PERM_TIE_MAX_PLAN, tie_max_rise_m=PERM_TIE_MAX_RISE,
-                local_zone_m=PERM_LOCAL_ZONE_R, girder_checks=PERM_GIRDER_CHECKS)
+                local_zone_m=PERM_LOCAL_ZONE_R, girder_checks=PERM_GIRDER_CHECKS, reinforcement_layout=PERM_RL_RULES)
 
 
 def _perm_options_summary(scn) -> str:
@@ -12362,6 +13053,12 @@ def _perm_draw_detail_options(layout, scn) -> None:
     col = box.column(align=True)
     col.prop(scn, "perm_opt_local_zone")
     col.prop(scn, "perm_opt_girder_checks")
+    col = box.column(align=True)
+    col.prop(scn, "perm_opt_reinf_layout")
+    if scn.perm_opt_reinf_layout:
+        col.prop_search(scn, "perm_opt_reinf_text", bpy.data, "texts", text="Rules")
+        if bpy.data.texts.get(scn.perm_opt_reinf_text) is None:
+            col.operator("perm.reinforcement_rules", icon='TEXT')
     _perm_label_wrapped(box, "Span axis = the line between the two farthest support groups", icon='EMPTY_AXIS')
 
 
@@ -12418,6 +13115,15 @@ def _perm_register_detail_options() -> None:
         description="Results report: a further line of stress extremes that leaves out the elements closer than "
                     "this to a support node, a point-load node or a stiff-to-soft material joint, where the "
                     "stresses are local artefacts of the idealised connection. 0 = no such line")
+    S.perm_opt_reinf_layout = BP(
+        name="Reinforcement layout (layered sections)", default=False,
+        description="Shells of the concrete materials named in the rules text get a layered section: concrete "
+                    "layers through the thickness plus the bars and strands the rules place (by material, "
+                    "direction, depth, or as lines at given heights above a girder soffit). Used by RUN ANALYSIS "
+                    "and by the modal analysis instead of the sections' smeared rebar ratio. Linear elastic")
+    S.perm_opt_reinf_text = bpy.props.StringProperty(
+        name="Rules", default=PERM_RL_TEXT,
+        description="Text block with the reinforcement-layout rules (JSON). 'Default rules' writes an example")
     S.perm_opt_girder_checks = BP(
         name="Girder checks and span report", default=False,
         description="For a girder on two supports: advice on the supports in the console (clamping, thrust), and in "
@@ -12426,7 +13132,7 @@ def _perm_register_detail_options() -> None:
 
 
 def _perm_unregister_detail_options() -> None:
-    for k in ["perm_opt_show", "perm_opt_local_zone"] + list(PERM_BRIDGE_PRESET):
+    for k in ["perm_opt_show", "perm_opt_local_zone", "perm_opt_reinf_layout", "perm_opt_reinf_text"] + list(PERM_BRIDGE_PRESET):
         if hasattr(bpy.types.Scene, k):
             try:
                 delattr(bpy.types.Scene, k)
@@ -13031,6 +13737,11 @@ def _perm_write_results_report(solver, scene, src_obj, support_groups):
                f"{n_off} elements with a shell offset")
     out.append(f"Linear solver : {getattr(solver, '_solve_engine', '?')}, "
                f"{getattr(solver.results, 'solve_time', 0.0):.1f} s")
+    _cor = getattr(solver, '_solve_correction', None)                        # v41
+    out.append(f"Solution check: residual |K u - F| / |F| = {getattr(solver, '_solve_residual', float('nan')):.1e}"
+               + (f"; a further correction changes u by {_cor:.1e} of its largest value" if _cor is not None else ""))
+    if not getattr(solver, '_solve_ok', True):
+        out.append(f"  WARNING     : {PERM_NOT_SOLVED_MSG}.")
     out.append("Formulation   : QUAD4 QM6 + MITC4, TRI3 CST + MITC3, Hughes-Brezzi drilling "
                f"(gamma {PERMSolver.DRILL_GAMMA:g}); warped quads linked to their mean plane")
     _det = []
@@ -13051,6 +13762,11 @@ def _perm_write_results_report(solver, scene, src_obj, support_groups):
     if PERM_TIE_OVERHANG and det_info.get('ties'):
         _det.append(f"overhang layers tied at {det_info['ties']} nodes")
     out.append("Connections   : " + ("; ".join(_det) if _det else "point connections") + f" ({PERM_VERSION})")
+    _rl = getattr(solver, '_rl_layout', None) or {}
+    if _rl:
+        out.append(f"Reinforcement : layout from the text block '{PERM_RL_NOTE}' in {len(_rl['eids'])} shells; the rebar ratios of their sections are not used")
+    elif PERM_RL_NOTE:
+        out.append(f"  WARNING     : {PERM_RL_NOT_USED_MSG}: {PERM_RL_NOTE}.")
     if not GIRDER:
         out.append("Options       : connection details " + ("as listed above" if _det else "off")
                    + "; girder checks and span report off (8b. Connection details in the panel)")
@@ -13093,6 +13809,20 @@ def _perm_write_results_report(solver, scene, src_obj, support_groups):
         out.append(f"  {sp['name']:<12} {sp['bc']:<9} {len(sp['ids']):4d} nodes  centre ({c[0]:+.3f}, {c[1]:+.3f}, {c[2]:+.3f})")
         out.append(f"      reaction F = ({F[0]/1e3:+9.3f}, {F[1]/1e3:+9.3f}, {F[2]/1e3:+9.3f}) kN   "
                    f"M about its centre = ({M[0]/1e3:+8.3f}, {M[1]/1e3:+8.3f}, {M[2]/1e3:+8.3f}) kN·m")
+        _spr = [e for e in (getattr(solver, '_support_springs', None) or []) if e['group'] == 'support_' + sp['name']]
+        if _spr:                                 # v33: elastic support, springs per node / pad (global X, Y, Z)
+            _k = _spr[0]['k']
+            out.append(f"      springs kx, ky, kz = {_k[0]/1e6:.4g}, {_k[1]/1e6:.4g}, {_k[2]/1e6:.4g} MN/m per "
+                       f"{'bearing pad' if len(_spr[0]['nodes']) > 1 or PERM_BEARING_PADS else 'node'}")
+            for e in _spr:
+                ue = (U[e['nodes'], :3] * e['weights'][:, None]).sum(0)
+                fe = -np.array(_k) * ue
+                pe = (P[e['nodes']] * e['weights'][:, None]).sum(0)
+                out.append(f"        at ({pe[0]:+.3f}, {pe[1]:+.3f}, {pe[2]:+.3f})  u = ({ue[0]*1e3:+8.4f}, {ue[1]*1e3:+8.4f}, "
+                           f"{ue[2]*1e3:+8.4f}) mm   spring force = ({fe[0]/1e3:+9.3f}, {fe[1]/1e3:+9.3f}, {fe[2]/1e3:+9.3f}) kN")
+            for l_ in (getattr(solver, '_support_links', None) or []):
+                if l_['group'] == 'support_' + sp['name']:
+                    out.append(f"      link along X between nodes {l_['a']} and {l_['b']}: k = {l_['k']/1e6:.4g} MN/m")
         if len(sp['ids']) <= 8:
             # the forces in each support node. A pinned node carries no
             # moment; 'M about its centre' is the moment of these forces about c.
@@ -13740,6 +14470,9 @@ class PERM_PT_SolverPanel(bpy.types.Panel):
                 ids = get_group_vertex_indices(obj, group_name)
                 row = box.row(align=True)
                 _bt = bc_type if bc_type != 'CUSTOM' else "[" + " ".join(perm_support_dofs(obj, suffix)) + "]"
+                if bc_type == 'ELASTIC':
+                    _ks = perm_support_springs(obj, suffix)
+                    _bt = "springs " + "/".join(f"{k/1e6:.3g}" for k in _ks[:3]) + " MN/m" + (f", link {_ks[3]/1e6:.3g}" if _ks[3] else "")
                 row.label(text=f"{suffix}: {_bt} ({len(ids)} verts)",
                           icon='CHECKMARK')
                 op = row.operator("perm.select_assignment", text="", icon='RESTRICT_SELECT_OFF')
@@ -13823,6 +14556,7 @@ class PERM_PT_SolverPanel(bpy.types.Panel):
         # ── 5b. SURFACE LOADS ─────────────────────────────────────
         layout.separator()
         _perm_draw_surface_loads(layout, scn, obj)
+        _perm_draw_load_presets(layout, scn, obj)     # v38
 
         # ── 5.5. SELF-WEIGHT / GRAVITY ──────────────────────────────────
         layout.separator()
@@ -13888,6 +14622,7 @@ class PERM_PT_SolverPanel(bpy.types.Panel):
 
         # ── 8b. CONNECTION DETAILS (options, off for a new model) ──
         _perm_draw_detail_options(layout, scn)
+        _perm_draw_modal(layout, scn)                 # v38
 
         self._draw_results(context, layout, scn)
 
@@ -14118,6 +14853,1940 @@ class PERM_OT_RebuildResultMaterials(bpy.types.Operator):
         return {'FINISHED'}
 
 
+
+# ── small helpers of the modal analysis: damping field, drawing in the 3D view, PNG file ─────────────────────────
+class _PermCaptured(Exception):
+    pass
+
+
+def perm_mode_damping(text, default_pct, n):
+    """Damping ratios of n modes: default_pct for all, overridden by 'mode:percent' pairs, e.g. '1:1.8, 2:1.2'."""
+    z = np.full(n, float(default_pct) / 100.0)
+    for part in (text or "").replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            a, b = part.split(":"); k = int(a); v = float(b)
+        except Exception:
+            raise RuntimeError(f"damping of modes: '{part}' is not 'mode:percent' (example: 1:1.8, 2:1.2)")
+        if not 1 <= k <= n:
+            raise RuntimeError(f"damping of modes: there is no mode {k} (the modal analysis has {n})")
+        if not v > 0:
+            raise RuntimeError(f"damping of modes: {v} % for mode {k} must be above 0")
+        z[k - 1] = v / 100.0
+    if not np.all(z > 0):
+        raise RuntimeError("the damping must be above 0")
+    return z
+
+
+def _perm_mode_covers(o, obj) -> bool:
+    """Objects hidden while a mode is shown (view and render): PERM's result meshes and working copies, other mode-shape
+    objects, and the mesh the model was copied from."""
+    if o.get("perm_result_viz") or o.get("perm_disp_viz") or o.get("perm_reaction_viz") or o.get("perm_working_copy") or o.get("perm_preview"):
+        return True
+    if any(str(k).startswith("perm_modal") for k in o.keys()):
+        return True
+    src = obj.get("perm_source_name")
+    return o.type == 'MESH' and ((src and o.name == src) or obj.name == o.name + "_FEA_Base")
+
+
+def _perm_nice_ticks(lo, hi, n=5):
+    span = max(hi - lo, 1e-12); raw = span / n; mag = 10 ** math.floor(math.log10(raw))
+    step = min((s * mag for s in (1, 2, 2.5, 5, 10) if s * mag >= raw), default=raw)
+    t0 = math.ceil(lo / step - 1e-9) * step
+    return [t0 + i * step for i in range(int((hi - t0) / step + 1e-9) + 1)]
+
+
+def _perm_gpu_text(x, y, s, size, color, align="left"):
+    import blf
+    _perm_blf_size(0, size); blf.color(0, *color)
+    w = blf.dimensions(0, s)[0]
+    blf.position(0, x - (w if align == "right" else w / 2 if align == "center" else 0), y, 0); blf.draw(0, s)
+    return w
+
+
+def _perm_gpu_lines(sh, segs, width, color):
+    """Line segments [(p, q), ...] (pixels) as quads of the given width."""
+    from gpu_extras.batch import batch_for_shader
+    if not segs:
+        return
+    V, I = [], []
+    for p, q in segs:
+        dx, dy = q[0] - p[0], q[1] - p[1]; L = math.hypot(dx, dy)
+        if L < 1e-6:
+            continue
+        nx, ny = -dy / L * width / 2, dx / L * width / 2
+        b = len(V); V += [(p[0] + nx, p[1] + ny), (p[0] - nx, p[1] - ny), (q[0] - nx, q[1] - ny), (q[0] + nx, q[1] + ny)]
+        I += [(b, b + 1, b + 2), (b, b + 2, b + 3)]
+    if not V:
+        return
+    batch = batch_for_shader(sh, 'TRIS', {"pos": V}, indices=I)
+    sh.bind(); sh.uniform_float("color", color); batch.draw(sh)
+
+
+def _perm_gpu_disc(sh, x, y, r, color):
+    from gpu_extras.batch import batch_for_shader
+    n = 20; V = [(x, y)] + [(x + r * math.cos(2 * math.pi * i / n), y + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
+    I = [(0, 1 + i, 1 + (i + 1) % n) for i in range(n)]
+    batch = batch_for_shader(sh, 'TRIS', {"pos": V}, indices=I)
+    sh.bind(); sh.uniform_float("color", color); batch.draw(sh)
+
+
+def perm_png_write(path, rgb):
+    """8-bit RGB PNG (H, W, 3) without Pillow."""
+    import zlib, struct
+    rgb = np.ascontiguousarray(rgb, np.uint8)
+    h, w, _ = rgb.shape
+    raw = np.empty((h, 1 + 3 * w), np.uint8); raw[:, 0] = 0; raw[:, 1:] = rgb.reshape(h, 3 * w)
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    with open(path + ".part", "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+                 + chunk(b"IDAT", zlib.compress(raw.tobytes(), 1)) + chunk(b"IEND", b""))
+    os.replace(path + ".part", path)
+
+
+
+# =====================================================================================================================
+# MODAL ANALYSIS. Natural frequencies and mode shapes of the model exactly as 'PERM: Solve FEA' builds it
+# (elements, rigid ties, connections, bearing pads, elastic supports, point supports) with a lumped mass matrix.
+# Linear elastic; nothing of the static solver is changed.
+# =====================================================================================================================
+PERM_MODAL_TIE_SCALE = 1.0e-2     # the rigid ties (PERM_RIGID_PENALTY x the largest diagonal) enter the eigen-problem
+                                  # x this factor: still 100 x stiffer than the structure, better conditioned
+
+
+def perm_modal_capture(context, obj):
+    """Build the model of obj exactly as 'PERM: Solve FEA' does and return the solver, stopped before the solve
+    (the traceback PERM prints for the stop is kept off the console)."""
+    import io, sys
+    box = {}
+    orig = PERMSolver.solve
+
+    def _cap(self):
+        box["s"] = self
+        raise _PermCaptured("model captured for the modal analysis (this message is expected)")
+    for o in context.view_layer.objects:
+        o.select_set(False)
+    obj.hide_set(False); obj.select_set(True); context.view_layer.objects.active = obj
+    scn = context.scene
+    kw = {k: False for k in PERM_OT_RunSolver.__annotations__ if k.startswith("viz_")}
+    err, old_err = io.StringIO(), sys.stderr
+    PERMSolver.solve = _cap
+    try:
+        sys.stderr = err
+        bpy.ops.perm.run_solver('EXEC_DEFAULT', element_type=str(getattr(scn, "perm_mesh_topology", "QUAD4")),
+                                apply_gravity=bool(getattr(scn, "perm_apply_gravity", True)), **kw)
+    except Exception:
+        if "s" not in box:
+            raise
+    finally:
+        sys.stderr = old_err; PERMSolver.solve = orig
+        if "s" not in box and err.getvalue():
+            print(err.getvalue(), file=sys.stderr)
+    if "s" not in box:
+        raise RuntimeError("PERM did not build the model (see the console)")
+    return box["s"]
+
+
+def perm_modal_mass(s, log=print):
+    """Lumped mass matrix of a captured PERM solver (all DOF). Shells: rho t A shared by PERM's nodal load weights,
+    plus the rotary inertia rho t^3/12 A of the mid-surface, moved to the nodes with the offset matrix of the
+    stiffness. Bars and beams: rho A L, half at each end. Returns (M, total mass in kg)."""
+    D = s.DOFS_PER_NODE; conv = s.converter; nd = s.n_dofs
+    rr, cc, vv = [], [], []
+    acc = sparse.csr_matrix((nd, nd)); total = 0.0
+
+    def flush():
+        nonlocal acc, rr, cc, vv
+        if rr:
+            vals = np.concatenate(vv); keep = vals != 0.0
+            acc = acc + sparse.coo_matrix((vals[keep], (np.concatenate(rr)[keep], np.concatenate(cc)[keep])), shape=(nd, nd)).tocsr()
+            rr, cc, vv = [], [], []
+    for e in conv.elements.values():
+        if getattr(e, "viz_only", False):
+            continue
+        mat = conv.materials.get(e.material_id, conv.materials[0]); rho = float(mat.density)
+        if rho == 0.0:
+            continue
+        idx = np.array([s.node_id_to_index[n] for n in e.node_ids]); X = s.node_coords[idx]; n = len(idx)
+        if _perm_is_line(e):
+            sec = conv.sections.get(e.section_id, None) if e.section_id else None
+            if not sec:
+                continue
+            A = float(sec['beam']['A']) if sec.get('beam') else float(sec.get('area', 0.0))
+            m = rho * A * float(np.linalg.norm(X[1] - X[0])); total += m
+            Me = np.zeros((D * n, D * n))
+            for i in range(n):
+                Me[D*i:D*i+3, D*i:D*i+3] = np.eye(3) * m / n
+        else:
+            area = float(s._compute_element_area(X, e.element_type)); t = float(e.thickness)
+            if area <= 0.0:
+                continue
+            m = rho * t * area; total += m
+            w = np.asarray(s._nodal_load_weights(e, X), float)
+            nc = 3 if n in (3, 6) else 4
+            _, T = s._compute_local_system(X[:nc])
+            loc = (X - X[0]) @ T
+            J = rho * t ** 3 / 12.0 * area
+            Jg = T @ np.diag([J, J, 0.0]) @ T.T
+            Me = np.zeros((D * n, D * n))
+            for i in range(n):
+                Me[D*i:D*i+3, D*i:D*i+3] = np.eye(3) * m * w[i]
+                Me[D*i+3:D*i+6, D*i+3:D*i+6] = Jg * w[i]
+            A_ = s._offset_matrix(e, T, n, loc)            # same node-to-mid-surface links as the stiffness
+            if A_ is not None:
+                Me = A_.T @ Me @ A_
+        dofs = (idx[:, None] * D + np.arange(D)[None, :]).ravel()
+        rr.append(np.repeat(dofs, len(dofs))); cc.append(np.tile(dofs, len(dofs))); vv.append(Me.ravel())
+        if len(rr) >= 15000:
+            flush()
+    flush()
+    acc.eliminate_zeros()
+    return acc, total
+
+
+def perm_modal_matrices(s, tie_scale=None, log=print):
+    """K and M on the free DOF of a captured PERM solver. K = elements + tie_scale x (rigid ties, connections)
+    + links, bearing pads and springs of the supports; the DOF of point supports are removed.
+    Returns (K, M, free DOF indices, total mass)."""
+    import gc
+    tie_scale = PERM_MODAL_TIE_SCALE if tie_scale is None else float(tie_scale)
+    t0 = time.time()
+    s.assemble_global_stiffness()
+    KA = s._K_global.tocsr(); s._K_global = None; gc.collect()
+    # the support stage (ties, connections, pads, springs, point supports) reads only the diagonal of K and adds its
+    # own terms, so it is run on the diagonal alone: same terms, a fraction of the memory
+    Dg = sparse.diags(KA.diagonal()).tocsr()
+    s._K_global = Dg; s._F_global = np.zeros(s.n_dofs)
+    s._apply_boundary_conditions()
+    Klinks = getattr(s, "_K_support_links", None)
+    Kties = (s._K_free - Dg).tocsr()
+    if Klinks is not None:
+        Kties = (Kties - Klinks).tocsr()
+    Kties.eliminate_zeros()
+    fixed = np.array(sorted(s._constrained_dofs), dtype=np.int64)
+    Ksup = (s._K_global - s._K_free).tocsr()               # pads + springs (+ the penalty of the point supports, removed below)
+    s._K_global = None; s._K_free = None; gc.collect()
+    K = KA + tie_scale * Kties + Ksup
+    if Klinks is not None:
+        K = K + Klinks
+    del KA, Kties, Ksup; gc.collect()
+    K = K.tocsr()                                          # symmetric to rounding; the factorisation reads the upper triangle
+    log(f"[PERM modal] stiffness and supports in {time.time()-t0:.0f} s: {s.n_dofs:,} DOF, {len(fixed)} DOF of point supports, "
+        f"{len(getattr(s, '_bearing_pads', []) or [])} bearing pads, {len(getattr(s, '_support_springs', []) or [])} springs")
+    t0 = time.time()
+    M, total = perm_modal_mass(s, log=log)
+    log(f"[PERM modal] lumped mass in {time.time()-t0:.0f} s: {total:,.1f} kg")
+    if total <= 0.0:
+        raise RuntimeError("the model has no mass: give the materials a density (1. Materials)")
+    free = np.setdiff1d(np.arange(s.n_dofs), fixed)
+    free = free[np.abs(K.diagonal())[free] > 0.0]
+    if len(free) < s.n_dofs:
+        K = K[free][:, free].tocsr(); gc.collect(); M = M[free][:, free].tocsr()
+    return K, M, free, total
+
+
+def perm_modal_eigen(K, M, nmodes=12, shift_hz=0.0, log=print, hold=None):
+    """Lowest modes of K phi = w^2 M phi by shift-invert Lanczos (ARPACK). shift_hz > 0: the modes nearest to that
+    frequency. Returns (frequencies in Hz, mode shapes on the free DOF, mass-normalised: phi^T M phi = 1).
+    hold: a dict {'K': K} instead of K; K is then released before the factorisation (large models)."""
+    if hold is not None:
+        K = hold.pop("K")
+    t0 = time.time(); n = K.shape[0]; two_pi = 2.0 * math.pi
+    nmodes = int(max(1, min(nmodes, n - 2)))
+    if n <= 600:                                           # small models: dense solution of M x = mu (K - sig M) x
+        import scipy.linalg as sla                         # (M may be singular: massless rotations; K - sig M is not)
+        sig0 = -(two_pi * 0.05) ** 2
+        mu, V = sla.eigh(M.toarray(), (K - sig0 * M).toarray())
+        keep = mu > 1e-14 * max(mu.max(), 1e-300)
+        lam = 1.0 / mu[keep] + sig0; V = V[:, keep]
+        fr = np.sqrt(np.clip(lam, 0.0, None)) / two_pi
+        o = np.argsort(np.abs(fr - shift_hz))[:nmodes] if shift_hz > 0 else np.argsort(lam)[:nmodes]
+        lam, V = lam[o], V[:, o]; eng = "dense (LAPACK)"; nmodes = len(o)
+    else:
+        sig = (two_pi * shift_hz) ** 2 if shift_hz > 0 else -(two_pi * 0.05) ** 2
+        A = (K - sig * M).tocsr(); ps = None; Au = None
+        del K                                              # only K - sigma M is factorised
+        try:                                               # MKL PARDISO, symmetric storage (upper triangle)
+            import pypardiso
+            ps = pypardiso.PyPardisoSolver(mtype=-2)
+            Au = sparse.triu(A, format="csr"); Au.sort_indices(); del A
+            ps.factorize(Au)
+            op = spla.LinearOperator(Au.shape, matvec=lambda b: ps.solve(Au, np.asarray(b, float).reshape(-1)), dtype=float)
+            eng = "PyPardiso (symmetric)"
+        except Exception as e:
+            if not isinstance(e, ImportError):
+                log(f"[PERM modal] PyPardiso failed ({e.__class__.__name__}: {e}); using SciPy SuperLU")
+            ps = None
+            if "A" not in locals():
+                A = (Au + sparse.triu(Au, k=1, format="csr").T).tocsr(); del Au
+            lu = spla.splu(A.tocsc(), permc_spec="MMD_AT_PLUS_A", diag_pivot_thresh=0.0, options={"SymmetricMode": True}); del A
+            op = spla.LinearOperator(lu.shape, matvec=lu.solve, dtype=float); eng = "SciPy SuperLU"
+        Kop = spla.LinearOperator((n, n), matvec=lambda b: b, dtype=float)      # shift-invert uses only OPinv and M
+        lam, V = spla.eigsh(Kop, k=nmodes, M=M, sigma=sig, which="LM", OPinv=op, tol=1e-9)
+        if ps is not None:
+            try:
+                ps.free_memory(everything=True)
+            except Exception:
+                pass
+    o = np.argsort(lam); lam, V = lam[o], V[:, o]
+    V = V / np.sqrt(np.einsum("ij,ij->j", V, M @ V))[None, :]
+    f = np.sqrt(np.clip(lam, 0.0, None)) / two_pi
+    log(f"[PERM modal] eigen-solve ({eng}, {nmodes} modes) in {time.time()-t0:.0f} s")
+    return f, V
+
+
+def perm_modal_table(s, M, free, f, V, total):
+    """Per mode: effective modal mass (% of the total) along the span, across it and vertical, the share of the
+    kinetic energy in each of these directions, and the dominant direction."""
+    D = s.DOFS_PER_NODE; nd = s.n_dofs
+    try:
+        ax, ac = s._span_axes(); ax = np.asarray(ax, float); ac = np.asarray(ac, float)
+    except Exception:
+        ax, ac = np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])
+    dirs = (("along", ax), ("across", ac), ("vertical", np.array([0.0, 0.0, 1.0])))
+    r = {}
+    for nm, dv in dirs:
+        v = np.zeros(nd)
+        for j in range(3):
+            v[np.arange(s.n_nodes) * D + j] = dv[j]
+        r[nm] = v[free]
+    mtot = {k: float(total) for k in r}                   # of the whole model (the mass on supported DOF included)
+    md = M.diagonal()
+    rows = []
+    for j in range(V.shape[1]):
+        phi = V[:, j]; Mphi = M @ phi
+        eff = {k: float((r[k] @ Mphi) ** 2 / mtot[k] * 100.0) if mtot[k] > 0 else 0.0 for k in r}
+        u = np.zeros(nd); u[free] = phi; mfull = np.zeros(nd); mfull[free] = md
+        U3 = u.reshape(-1, D)[:, :3]; m3 = mfull.reshape(-1, D)[:, :3].mean(axis=1)
+        ke = {nm: float(np.sum(m3 * (U3 @ dv) ** 2)) for nm, dv in dirs}
+        tot = sum(ke.values()) or 1.0
+        share = {k: ke[k] / tot for k in ke}
+        rows.append(dict(mode=j + 1, frequency_hz=float(f[j]), direction=max(share, key=share.get),
+                         eff_mass_along_pct=eff["along"], eff_mass_across_pct=eff["across"], eff_mass_vertical_pct=eff["vertical"],
+                         energy_along=share["along"], energy_across=share["across"], energy_vertical=share["vertical"]))
+    return rows, ax, ac
+
+
+def perm_modal_object(s, f, U, name):
+    """Copy of the working mesh with one shape key per mode (largest translation = 1 m at value 1)."""
+    old = bpy.data.objects.get(name)
+    if old is not None:
+        me_old = old.data
+        bpy.data.objects.remove(old, do_unlink=True)
+        if me_old and me_old.users == 0:
+            bpy.data.meshes.remove(me_old)
+    src = s.converter.working_object or s.converter.source_object
+    ob = src.copy(); ob.data = src.data.copy(); ob.name = name
+    for k in ("perm_working_copy", "perm_disp_viz"):
+        if k in ob:
+            del ob[k]
+    ob["perm_modal"] = True; ob["perm_source_name"] = s.converter.source_name
+    bpy.context.collection.objects.link(ob)
+    ob.hide_viewport = False; ob.hide_render = False
+    try:
+        ob.hide_set(False)
+    except Exception:
+        pass
+    me = ob.data; nv = len(me.vertices)
+    node = -np.ones(nv, np.int64)
+    for vi, nid in s.converter._vert_to_node.items():
+        if vi < nv and nid in s.node_id_to_index:
+            node[vi] = s.node_id_to_index[nid]
+    ok = node >= 0
+    R = np.array(ob.matrix_world.to_3x3().inverted())      # world displacement -> object frame (as the displacement view)
+    rest = np.empty(nv * 3); me.vertices.foreach_get("co", rest); rest = rest.reshape(nv, 3)
+    if me.shape_keys is None:
+        ob.shape_key_add(name="Basis", from_mix=False)
+    for j in range(U.shape[0]):
+        d = np.zeros((nv, 3)); d[ok] = U[j][node[ok]] @ R.T
+        kb = ob.shape_key_add(name=f"Mode {j+1}: {f[j]:.3f} Hz", from_mix=False)
+        kb.data.foreach_set("co", (rest + d).ravel()); kb.slider_min = -10.0; kb.slider_max = 10.0; kb.value = 0.0
+    me.update()
+    return ob
+
+
+def perm_modal(context, obj, nmodes=12, shift_hz=0.0, case="modal", out_dir=None, make_object=True, log=print):
+    """Modal analysis of obj. Writes <case>_modes.csv, <case>_modes.npz (node coordinates P, translations U of the
+    mass-normalised modes, f, span axes, mass) and <case>_report.txt; builds the object 'PERM_modes_<case>' with one
+    shape key per mode. Returns the rows of the table."""
+    scn = context.scene; t0 = time.time()
+    perm_mode_stop(context)                                # v40: a mode that is being shown
+    s = perm_modal_capture(context, obj)
+    K, M, free, total = perm_modal_matrices(s, log=log)
+    hold = {"K": K}; del K
+    f, V = perm_modal_eigen(None, M, nmodes=nmodes, shift_hz=shift_hz, log=log, hold=hold)
+    rows, ax, ac = perm_modal_table(s, M, free, f, V, total)
+    D = s.DOFS_PER_NODE; nm = V.shape[1]
+    full = np.zeros((nm, s.n_dofs)); full[:, free] = V.T
+    U6 = full.reshape(nm, s.n_nodes, D)
+    U = U6[:, :, :3]
+    amax = np.abs(U).reshape(nm, -1).max(axis=1); amax[amax == 0] = 1.0
+    out_dir = out_dir or os.path.join(_perm_results_dir(scn), "modal_" + case)
+    os.makedirs(out_dir, exist_ok=True)
+    base = os.path.join(out_dir, case)
+    cols = ["mode", "frequency_hz", "direction", "eff_mass_along_pct", "eff_mass_across_pct", "eff_mass_vertical_pct",
+            "energy_along", "energy_across", "energy_vertical"]
+    with open(base + "_modes.csv", "w") as fh:
+        fh.write(",".join(cols) + "\n")
+        for r in rows:
+            fh.write(",".join(str(r[c]) if c in ("mode", "direction") else f"{r[c]:.6g}" for c in cols) + "\n")
+    np.savez_compressed(base + "_modes.npz", P=s.node_coords.astype(np.float64), U=U.astype(np.float32),
+                        R=U6[:, :, 3:].astype(np.float32), f=f, ax=ax, ac=ac, mass_kg=total,
+                        node_ids=np.array([s.index_to_node_id[i] for i in range(s.n_nodes)]),
+                        note="mass-normalised modes (phi^T M phi = 1, kg and m); U translations, R rotations, global axes")
+    with open(base + "_report.txt", "w") as fh:
+        fh.write(f"PERM {PERM_VERSION} modal analysis '{case}' of '{obj.name}'\n")
+        fh.write(f"{s.n_nodes:,} nodes, {len(free):,} free DOF, total mass {total:,.1f} kg, lumped mass matrix, "
+                 f"rigid ties x {PERM_MODAL_TIE_SCALE:g}\n")
+        fh.write(f"span axis ({ax[0]:.4f}, {ax[1]:.4f}, {ax[2]:.4f}), across ({ac[0]:.4f}, {ac[1]:.4f}, {ac[2]:.4f})\n\n")
+        fh.write("mode  f (Hz)    direction   effective mass % (along / across / vertical)\n")
+        for r in rows:
+            fh.write(f"{r['mode']:4d}  {r['frequency_hz']:8.3f}  {r['direction']:10s}  {r['eff_mass_along_pct']:6.1f} / "
+                     f"{r['eff_mass_across_pct']:6.1f} / {r['eff_mass_vertical_pct']:6.1f}\n")
+    ob = None
+    if make_object:
+        ob = perm_modal_object(s, f, U / amax[:, None, None], f"PERM_modes_{case}")
+    scn["perm_modal_rows"] = json.dumps([[r["mode"], round(r["frequency_hz"], 4), r["direction"],
+                                           round(r["eff_mass_along_pct"], 1), round(r["eff_mass_across_pct"], 1),
+                                           round(r["eff_mass_vertical_pct"], 1)] for r in rows])
+    scn["perm_modal_dir"] = out_dir; scn["perm_modal_case_done"] = case
+    scn["perm_modal_object"] = ob.name if ob is not None else ""
+    scn["perm_modal_mass"] = float(total); scn["perm_modal_shift_done"] = float(shift_hz)
+    if hasattr(scn, "perm_mode_items"):                    # v40: the list of the panel
+        _perm_mode_fill(scn); scn.perm_mode_index = 0
+    if ob is not None and not scn.is_property_set("perm_modal_amp"):       # v40: about 2 % of the size of the model
+        size = float(np.linalg.norm(s.node_coords.max(axis=0) - s.node_coords.min(axis=0)))
+        scn.perm_modal_amp = float(f"{0.02 * size:.1g}")
+    try:                                                   # leave the scene as it was: the model shown, PERM's working copy hidden
+        if ob is not None:
+            ob.hide_set(True)                              # v40: shown by 'Play mode' (it would lie on the model)
+        wo = getattr(s.converter, "working_object", None)
+        if wo is not None and wo is not obj:
+            wo.hide_set(True)
+        obj.hide_set(False)
+        for o in context.view_layer.objects:               # v40: the model is active again, ready for Edit Mode
+            o.select_set(o is obj)
+        context.view_layer.objects.active = obj
+    except Exception:
+        pass
+    log(f"[PERM modal] '{case}': " + ", ".join(f"{x:.3f}" for x in f[:8]) + f" Hz{' ...' if len(f) > 8 else ''}; "
+        f"done in {time.time()-t0:.0f} s; results in {out_dir}")
+    return rows
+
+
+def perm_modal_show(context, mode, amplitude=0.3, animate=False):
+    """Show one mode on the object of the last modal analysis (shape key value = amplitude in m at the node that moves most)."""
+    scn = context.scene
+    ob = bpy.data.objects.get(scn.get("perm_modal_object", ""))
+    if ob is None or ob.data.shape_keys is None:
+        raise RuntimeError("no mode shapes: run the modal analysis first")
+    keys = [k for k in ob.data.shape_keys.key_blocks if k.name.startswith("Mode ")]
+    if not 1 <= mode <= len(keys):
+        raise RuntimeError(f"mode {mode}: the analysis has modes 1 to {len(keys)}")
+    perm_mode_stop(context)                                # v40
+    try:
+        ob.data.shape_keys.animation_data_clear()
+    except Exception:
+        pass
+    for j, k in enumerate(keys):
+        k.value = amplitude if j == mode - 1 else 0.0
+    ob.active_shape_key_index = list(ob.data.shape_keys.key_blocks).index(keys[mode - 1])
+    if animate:
+        n = 48
+        for fr in range(1, n + 1):
+            keys[mode - 1].value = amplitude * math.sin(2.0 * math.pi * (fr - 1) / n)
+            keys[mode - 1].keyframe_insert("value", frame=fr)
+        scn.frame_start = 1; scn.frame_end = n
+    ob.hide_viewport = False
+    try:
+        ob.hide_set(False)
+    except Exception:
+        pass
+    return keys[mode - 1].name
+
+
+class PERM_OT_Modal(bpy.types.Operator):
+    """Natural frequencies and mode shapes of the model as 'PERM: Solve FEA' builds it (linear elastic, lumped mass).
+    Blocks Blender while it runs"""
+    bl_idname = "perm.modal"
+    bl_label = "Run modal analysis"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        scn = context.scene
+        obj = _perm_resolve_source(context)                 # v40: the model the panel names (as RUN ANALYSIS)
+        if obj is None or obj.type != 'MESH':
+            self.report({'ERROR'}, "select the model"); return {'CANCELLED'}
+        try:
+            rows = perm_modal(context, obj, nmodes=scn.perm_modal_n, shift_hz=scn.perm_modal_shift,
+                              case=scn.perm_modal_case or "modal", make_object=scn.perm_modal_shapes)
+        except Exception as e:
+            import traceback; traceback.print_exc()
+            self.report({'ERROR'}, f"modal analysis failed: {e}"); return {'CANCELLED'}
+        self.report({'INFO'}, f"modal analysis finished: first mode {rows[0]['frequency_hz']:.3f} Hz ({rows[0]['direction']})")
+        return {'FINISHED'}
+
+
+class PERM_OT_ModalShow(bpy.types.Operator):
+    """Show the chosen mode shape on the object 'PERM_modes_<case>'"""
+    bl_idname = "perm.modal_show"
+    bl_label = "Show mode shape"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        scn = context.scene
+        try:
+            nm = perm_modal_show(context, scn.perm_modal_mode, scn.perm_modal_amp, scn.perm_modal_animate)
+        except Exception as e:
+            self.report({'ERROR'}, str(e)); return {'CANCELLED'}
+        self.report({'INFO'}, f"shown: {nm}" + (" (press Play)" if scn.perm_modal_animate else ""))
+        return {'FINISHED'}
+
+
+def _perm_draw_modal(layout, scn) -> None:
+    """v40: the modal analysis has its own panel below this one."""
+    box = layout.box()
+    box.label(text="8c. Modal analysis", icon='RNDCURVE')
+    _perm_label_wrapped(box, "Modes, animations and frequency response: panel 'PERM Modal Analysis' below", icon='TRIA_DOWN')
+
+
+def _perm_register_modal() -> None:
+    S = bpy.types.Scene
+    S.perm_modal_case = bpy.props.StringProperty(name="Case", default="modal")
+    S.perm_modal_n = bpy.props.IntProperty(name="Number of modes", default=12, min=1, soft_max=60)
+    S.perm_modal_shift = bpy.props.FloatProperty(name="Near (Hz)", default=0.0, min=0.0, soft_max=100.0,
+                                                 description="0 = the lowest modes; otherwise the modes nearest to this frequency")
+    S.perm_modal_shapes = bpy.props.BoolProperty(name="Mode shapes for the animation", default=True,
+                                                 description="Build 'PERM_modes_<case>': a copy of the mesh with one shape key per mode")
+    S.perm_modal_mode = bpy.props.IntProperty(name="Mode", default=1, min=1, soft_max=60)
+    S.perm_modal_amp = bpy.props.FloatProperty(name="Largest movement (m)", default=0.3, min=0.0, soft_max=5.0, update=_perm_mode_refresh,
+                                               description="Displayed displacement of the node that moves most (a mode shape has no physical amplitude)")
+    S.perm_modal_animate = bpy.props.BoolProperty(name="Animate", default=False,
+                                                  description="Key one cycle of the mode over 48 frames (press Play)")
+
+
+def _perm_unregister_modal() -> None:
+    for k in ("perm_modal_case", "perm_modal_n", "perm_modal_shift", "perm_modal_shapes", "perm_modal_mode", "perm_modal_amp",
+              "perm_modal_animate"):
+        if hasattr(bpy.types.Scene, k):
+            try:
+                delattr(bpy.types.Scene, k)
+            except Exception:
+                pass
+
+
+# =====================================================================================================================
+# PANEL 'PERM Modal Analysis'. The modes in a list, each mode moving on the bridge (played in the 3D view,
+# with the displacement as colour), and the frequency response (accelerance spectrum) for a hammer point and response
+# points, by superposition of the computed modes. Linear; the damping is typed in (a model does not compute damping).
+# =====================================================================================================================
+PERM_MODE_RAMP = ((0.00, (0.0, 0.0, 1.0)), (0.25, (0.0, 1.0, 1.0)), (0.50, (0.0, 1.0, 0.0)),
+                  (0.75, (1.0, 1.0, 0.0)), (1.00, (1.0, 0.0, 0.0)))      # none ... largest movement of the mode (RGB)
+PERM_MODE_FADE = 0.25              # moving colours: full strength from this share of the largest movement on; below it
+                                   # the model's own texture shows through, and a model at rest shows its texture alone
+PERM_FRF_COLORS = ("#1f5fa8", "#b5541c", "#2e7d4f", "#7a4fa3", "#8a6d00", "#0f7f8c", "#a02c5a", "#555555")
+PERM_FRF_MAX_POINTS = 8
+_PERM_MODE_DRAW_HANDLE = None
+_PERM_MODE_FLAGS = {}
+_PERM_FRF_CACHE = {}               # folder/case -> data of the last frequency response, for the curve in the 3D view
+
+
+# ---------------------------------------------------------------- mode-shape animation
+def _perm_mode_object(scn):
+    ob = bpy.data.objects.get(scn.get("perm_modal_object", ""))
+    if ob is None or ob.type != 'MESH' or ob.data.shape_keys is None:
+        return None
+    return ob
+
+
+def _perm_mode_keys(ob):
+    return [k for k in ob.data.shape_keys.key_blocks if k.name.startswith("Mode ")]
+
+
+def _perm_mode_fill(scn) -> int:
+    """The list of the panel from the rows of the last modal analysis."""
+    try:
+        rows = json.loads(scn.get("perm_modal_rows", "") or "[]")
+    except Exception:
+        rows = []
+    items = scn.perm_mode_items
+    items.clear()
+    for r in rows:
+        it = items.add()
+        it.mode = int(r[0]); it.freq = float(r[1]); it.direction = str(r[2])
+        it.eff = float({"along": r[3], "across": r[4], "vertical": r[5]}.get(r[2], 0.0))
+    if rows:
+        scn.perm_mode_index = min(max(scn.perm_mode_index, 0), len(rows) - 1)
+    return len(rows)
+
+
+def _perm_mode_socket(sockets, identifier):
+    return next(s for s in sockets if s.identifier == identifier)
+
+
+def _perm_mode_material(src, name, cache):
+    """Copy of a material whose base colour is mixed with the colour of the movement: of the instant (position minus the
+    position at rest) or, steady, of the largest movement of each point in the cycle (attribute perm_mode_env)."""
+    if src is not None and src.name in cache:
+        return cache[src.name]
+    m = src.copy() if src is not None else bpy.data.materials.new(name)
+    m.name = name[:63]; m.use_nodes = True; m["perm_mode_material"] = True
+    nt = m.node_tree; N, L = nt.nodes, nt.links
+    bsdf = next((n for n in N if n.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is None:                                       # no Principled shader: a plain one takes its place in the copy
+        N.clear(); bsdf = N.new("ShaderNodeBsdfPrincipled"); out = N.new("ShaderNodeOutputMaterial")
+        bsdf.inputs["Base Color"].default_value = (0.6, 0.6, 0.6, 1.0)
+        L.new(bsdf.outputs[0], out.inputs[0])
+
+    def math_node(op, name=None, b=None, clamp=False):
+        n = N.new("ShaderNodeMath"); n.operation = op; n.use_clamp = clamp
+        if name:
+            n.name = name
+        if b is not None:
+            n.inputs[1].default_value = b
+        return n
+    tc = N.new("ShaderNodeTexCoord")
+    rest = N.new("ShaderNodeAttribute"); rest.attribute_name = "perm_mode_rest"
+    env = N.new("ShaderNodeAttribute"); env.attribute_name = "perm_mode_env"
+    sub = N.new("ShaderNodeVectorMath"); sub.operation = 'SUBTRACT'
+    ln = N.new("ShaderNodeVectorMath"); ln.operation = 'LENGTH'
+    div = math_node('DIVIDE', "PERM_mode_amp", 1.0, True)
+    pick = N.new("ShaderNodeMix"); pick.data_type = 'FLOAT'; pick.name = "PERM_mode_steady"
+    fade = math_node('DIVIDE', None, PERM_MODE_FADE, True)
+    full = math_node('MAXIMUM', "PERM_mode_full", 0.0, True)
+    mul = math_node('MULTIPLY', "PERM_mode_strength", 1.0, True)
+    ramp = N.new("ShaderNodeValToRGB"); cr = ramp.color_ramp; cr.interpolation = 'LINEAR'
+    while len(cr.elements) < len(PERM_MODE_RAMP):
+        cr.elements.new(0.5)
+    for el, (pos, col) in zip(cr.elements, PERM_MODE_RAMP):
+        el.position = pos; el.color = (*col, 1.0)
+    mix = N.new("ShaderNodeMix"); mix.data_type = 'RGBA'; mix.blend_type = 'MIX'; mix.name = "PERM_mode_mix"
+    L.new(tc.outputs["Object"], sub.inputs[0]); L.new(rest.outputs["Vector"], sub.inputs[1])
+    L.new(sub.outputs["Vector"], ln.inputs[0]); L.new(ln.outputs["Value"], div.inputs[0])
+    L.new(div.outputs[0], _perm_mode_socket(pick.inputs, "A_Float")); L.new(env.outputs["Fac"], _perm_mode_socket(pick.inputs, "B_Float"))
+    val = _perm_mode_socket(pick.outputs, "Result_Float")
+    L.new(val, ramp.inputs[0]); L.new(val, fade.inputs[0]); L.new(fade.outputs[0], full.inputs[0]); L.new(full.outputs[0], mul.inputs[0])
+    L.new(mul.outputs[0], _perm_mode_socket(mix.inputs, "Factor_Float"))
+    bc = bsdf.inputs["Base Color"]; A = _perm_mode_socket(mix.inputs, "A_Color")
+    if bc.is_linked:
+        L.new(bc.links[0].from_socket, A)
+    else:
+        A.default_value = bc.default_value
+    L.new(ramp.outputs[0], _perm_mode_socket(mix.inputs, "B_Color")); L.new(_perm_mode_socket(mix.outputs, "Result_Color"), bc)
+    for k, nd in enumerate((tc, rest, env, sub, ln, div, pick, fade, full, mul, ramp, mix)):
+        nd.location = (bsdf.location.x - 2300 + 180 * k, bsdf.location.y + 480 - 60 * (k % 3))
+    if src is not None:
+        cache[src.name] = m
+    return m
+
+
+def _perm_mode_prepare(ob) -> None:
+    """Once per mode-shape object: the rest positions, the largest movement of every shape key, the coloured materials."""
+    if ob.get("perm_mode_ready"):
+        return
+    me = ob.data; nv = len(me.vertices)
+    basis = np.empty(nv * 3, np.float32); me.shape_keys.key_blocks[0].data.foreach_get("co", basis)
+    for nm, typ in (("perm_mode_rest", 'FLOAT_VECTOR'), ("perm_mode_env", 'FLOAT')):
+        a = me.attributes.get(nm)
+        if a is not None:
+            me.attributes.remove(a)
+        me.attributes.new(nm, typ, 'POINT')
+    me.attributes["perm_mode_rest"].data.foreach_set("vector", basis)
+    M3 = np.array(ob.matrix_world.to_3x3()); mw, ml = [], []
+    b3 = basis.reshape(nv, 3); co = np.empty(nv * 3, np.float32)
+    for k in _perm_mode_keys(ob):
+        k.data.foreach_get("co", co); d = (co.reshape(nv, 3) - b3).astype(np.float64)
+        ml.append(float(np.sqrt((d * d).sum(1).max()))); dw = d @ M3.T
+        mw.append(float(np.sqrt((dw * dw).sum(1).max())))
+    ob["perm_mode_max_world"] = mw; ob["perm_mode_max_local"] = ml
+    cache = {}
+    if len(ob.material_slots):
+        for sl in ob.material_slots:
+            sl.material = _perm_mode_material(sl.material, f"PERM_mode_{sl.material.name if sl.material else 'colour'}", cache)
+    else:
+        me.materials.append(_perm_mode_material(None, "PERM_mode_colour", cache))
+    ob["perm_mode_ready"] = True
+
+
+def _perm_mode_cycle(scn) -> int:
+    """Frames of one cycle."""
+    fps = float(scn.render.fps) / max(float(scn.render.fps_base), 1e-9)
+    return int(max(8, round(float(scn.perm_mode_period) * fps)))
+
+
+def _perm_mode_clear_drivers(ob) -> None:
+    sk = ob.data.shape_keys
+    if sk is None:
+        return
+    for k in sk.key_blocks:
+        try:
+            k.driver_remove("value")
+        except Exception:
+            pass
+    if sk.animation_data is not None and sk.animation_data.action is not None:
+        sk.animation_data.action = None                    # a cycle keyed by perm.modal_show
+    for k in _perm_mode_keys(ob):
+        k.value = 0.0
+
+
+def _perm_mode_apply(scn, ob, mode) -> str:
+    """Let ob move in one mode with the settings of the panel. Returns the name of the mode."""
+    keys = _perm_mode_keys(ob)
+    if not 1 <= mode <= len(keys):
+        raise RuntimeError(f"mode {mode}: the analysis has modes 1 to {len(keys)}")
+    _perm_mode_prepare(ob)
+    _perm_mode_clear_drivers(ob)
+    j = mode - 1; kb = keys[j]; n = _perm_mode_cycle(scn); amp = float(scn.perm_modal_amp)
+    mw, ml = float(ob["perm_mode_max_world"][j]) or 1.0, float(ob["perm_mode_max_local"][j]) or 1.0
+    peak = amp / mw                                        # key value at which the largest movement is 'amp' metres
+    kb.slider_min = min(kb.slider_min, -10.0); kb.slider_max = max(kb.slider_max, 10.0)
+    peak = min(peak, kb.slider_max)
+    fc = kb.driver_add("value")
+    for md in list(fc.modifiers):
+        fc.modifiers.remove(md)
+    fc.driver.type = 'SCRIPTED'
+    fc.driver.expression = f"{peak:.7g}*sin(6.283185307*(frame-1)/{n})"          # a 'simple expression': needs no script permission
+    me = ob.data; nv = len(me.vertices)
+    basis = np.empty(nv * 3, np.float32); co = np.empty(nv * 3, np.float32)
+    me.shape_keys.key_blocks[0].data.foreach_get("co", basis); kb.data.foreach_get("co", co)
+    d = (co - basis).reshape(nv, 3).astype(np.float64)
+    me.attributes["perm_mode_env"].data.foreach_set("value", (np.sqrt((d * d).sum(1)) / ml).astype(np.float32))
+    kind = scn.perm_mode_colors; steady = 1.0 if kind == 'STEADY' else 0.0
+    for sl in ob.material_slots:
+        nt = sl.material.node_tree if sl.material is not None else None
+        if nt is None or nt.nodes.get("PERM_mode_strength") is None:
+            continue
+        nt.nodes["PERM_mode_amp"].inputs[1].default_value = max(peak * ml, 1e-12)
+        _perm_mode_socket(nt.nodes["PERM_mode_steady"].inputs, "Factor_Float").default_value = steady
+        nt.nodes["PERM_mode_full"].inputs[1].default_value = steady
+        nt.nodes["PERM_mode_strength"].inputs[1].default_value = 0.0 if kind == 'NONE' else float(scn.perm_mode_strength)
+    me.update()
+    scn.frame_start = 1; scn.frame_end = n
+    if not 1 <= scn.frame_current <= n:
+        scn.frame_set(1)
+    return kb.name
+
+
+def _perm_mode_state(scn):
+    try:
+        return json.loads(scn.get("perm_mode_state", "") or "{}")
+    except Exception:
+        return {}
+
+
+def _perm_mode_views():
+    for wi, win in enumerate(bpy.context.window_manager.windows if bpy.context.window_manager else []):
+        for ai, area in enumerate(win.screen.areas):
+            if area.type == 'VIEW_3D':
+                for sp in area.spaces:
+                    if sp.type == 'VIEW_3D':
+                        yield f"{wi}/{ai}", sp
+
+
+def _perm_mode_playing(context) -> bool:
+    return any(w.screen.is_animation_playing for w in (context.window_manager.windows if context.window_manager else []))
+
+
+def perm_mode_play(context, mode, start=True) -> str:
+    """Show a mode moving on the bridge. The model and PERM's result meshes are hidden until perm_mode_stop."""
+    scn = context.scene; ob = _perm_mode_object(scn)
+    if ob is None:
+        raise RuntimeError("no mode shapes: run the modal analysis with 'Mode shapes for the animation' switched on")
+    if not 1 <= mode <= len(_perm_mode_keys(ob)):
+        raise RuntimeError(f"mode {mode}: the analysis has modes 1 to {len(_perm_mode_keys(ob))}")
+    act = context.view_layer.objects.active
+    if act is not None and act.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    if not _perm_mode_state(scn):
+        st = dict(object=ob.name, frame=[scn.frame_start, scn.frame_end, scn.frame_current], sync=scn.sync_mode,
+                  active=act.name if act is not None else "", selected=[o.name for o in context.selected_objects],
+                  hid=[], shading={k: sp.shading.type for k, sp in _perm_mode_views()})
+        for o in scn.objects:                              # everything that would cover the moving model
+            if o is not ob and _perm_mode_covers(o, ob) and (o.visible_get() or not o.hide_render):
+                st["hid"].append([o.name, bool(o.hide_get()), bool(o.hide_render)])
+                o.hide_set(True); o.hide_render = True
+        scn["perm_mode_state"] = json.dumps(st)
+        scn.sync_mode = 'FRAME_DROP'                       # keeps the time of a cycle on large models
+        scn.frame_set(1)
+    ob.hide_viewport = False; ob.hide_render = False
+    ob.hide_set(False)
+    name = _perm_mode_apply(scn, ob, mode)
+    if scn.perm_mode_colors != 'NONE':
+        for _k, sp in _perm_mode_views():
+            if sp.shading.type in ('SOLID', 'WIREFRAME'):
+                sp.shading.type = 'MATERIAL'
+    if start and not bpy.app.background and not _perm_mode_playing(context):
+        bpy.ops.screen.animation_play()
+    return name
+
+
+def perm_mode_stop(context) -> bool:
+    """End of the animation: the scene as it was before perm_mode_play (the mode-shape object stays in the file, hidden)."""
+    scn = context.scene; st = _perm_mode_state(scn)
+    if not st:
+        return False
+    if not bpy.app.background and _perm_mode_playing(context):
+        try:
+            bpy.ops.screen.animation_cancel(restore_frame=False)
+        except Exception:
+            pass
+    ob = bpy.data.objects.get(st.get("object", ""))
+    if ob is not None:
+        _perm_mode_clear_drivers(ob)
+        try:
+            ob.hide_set(True); ob.hide_render = True
+        except Exception:
+            pass
+    for nm, hid, hr in st.get("hid", []):
+        o = bpy.data.objects.get(nm)
+        if o is not None:
+            try:
+                o.hide_set(bool(hid))
+            except Exception:
+                pass
+            o.hide_render = bool(hr)
+    fr = st.get("frame")
+    if fr:
+        scn.frame_start, scn.frame_end = int(fr[0]), int(fr[1]); scn.frame_set(int(fr[2]))
+    try:
+        scn.sync_mode = st.get("sync", scn.sync_mode)
+    except Exception:
+        pass
+    sh = st.get("shading", {})
+    for k, sp in _perm_mode_views():
+        if k in sh:
+            try:
+                sp.shading.type = sh[k]
+            except Exception:
+                pass
+    try:
+        for nm in st.get("selected", []):
+            o = bpy.data.objects.get(nm)
+            if o is not None and o.visible_get():
+                o.select_set(True)
+        o = bpy.data.objects.get(st.get("active", ""))
+        if o is not None and o.name in context.view_layer.objects:
+            context.view_layer.objects.active = o
+    except Exception:
+        pass
+    del scn["perm_mode_state"]
+    return True
+
+
+def _perm_mode_refresh(self, context):
+    """The settings of the panel act at once on a mode that is shown."""
+    scn = context.scene
+    if not _perm_mode_state(scn):
+        return
+    ob = _perm_mode_object(scn)
+    if ob is None:
+        return
+    try:
+        _perm_mode_apply(scn, ob, scn.perm_mode_index + 1)
+        if scn.perm_mode_colors != 'NONE':
+            for _k, sp in _perm_mode_views():
+                if sp.shading.type in ('SOLID', 'WIREFRAME'):
+                    sp.shading.type = 'MATERIAL'
+    except Exception as e:
+        print(f"[PERM modal] {e}")
+
+
+def _perm_mode_picked(self, context):
+    context.scene.perm_modal_mode = context.scene.perm_mode_index + 1
+    _perm_mode_refresh(self, context)
+
+
+def perm_mode_speed_text(f, period) -> str:
+    x = float(f) * float(period)
+    return "real speed" if abs(x - 1.0) < 0.05 else f"{x:,.0f} x slower than real" if x >= 10 else \
+        f"{x:.1f} x slower than real" if x > 1.0 else f"{1.0/max(x, 1e-9):.1f} x faster than real"
+
+
+# ---------------------------------------------------------------- frequency response
+def perm_frf_grid(f_modes, zeta, lo, hi, step):
+    """Frequencies of the curve: every 'step' Hz, closer around each mode (its peak is a few 2 zeta f wide), and the
+    computed natural frequencies themselves."""
+    g = [np.arange(lo, hi + 0.5 * step, step), np.array([lo, hi])]
+    u = np.linspace(-1.0, 1.0, 61) ** 3 * 8.0              # +- 8 half-bandwidths, densest at the mode
+    for fr, z in zip(f_modes, zeta):
+        g.append(fr * (1.0 + z * u))
+    g = np.unique(np.concatenate(g))
+    return g[(g >= lo) & (g <= hi)]
+
+
+def perm_frf_compute(f_modes, zeta, phi_in, phi_out, freqs, quantity='ACC'):
+    """Frequency response (P points x frequencies, complex) to a unit force: mass-normalised modes f_modes (R,) Hz with
+    damping ratios zeta (R,), mode values at the force phi_in (R,) and at the responses phi_out (R, P).
+    ACC: acceleration per force (accelerance, 1/kg), VEL: velocity per force, DIS: displacement per force."""
+    wr = 2 * np.pi * np.asarray(f_modes, float); w = 2 * np.pi * np.asarray(freqs, float); z = np.asarray(zeta, float)
+    D = wr[:, None] ** 2 - w[None, :] ** 2 + 2j * z[:, None] * wr[:, None] * w[None, :]
+    with np.errstate(divide='ignore', invalid='ignore'):
+        G = np.where(D == 0, 0.0, 1.0 / np.where(D == 0, 1.0, D))
+    H = np.einsum("rp,r,rf->pf", np.asarray(phi_out, float), np.asarray(phi_in, float), G)
+    return H * {'ACC': -(w ** 2), 'VEL': 1j * w, 'DIS': np.ones_like(w)}[quantity][None, :]
+
+
+PERM_FRF_Q = {'ACC': ("Accelerance", "m/s² per N", "acceleration per unit force"),
+              'VEL': ("Mobility", "m/s per N", "velocity per unit force"),
+              'DIS': ("Receptance", "m per N", "displacement per unit force")}
+
+
+def perm_frf_peaks(freqs, mag, f_modes, zeta, phi_in, phi_out, floor=1e-3):
+    """Peaks of one curve: [(Hz, value, main mode)], those above floor x the largest value of the curve. Main mode: of the
+    modes that lie at the peak (within 4 zeta f, at least 2 %) the one with the largest part in the curve there - not
+    simply the nearest, which the hit may not excite; without such a mode, the one with the largest part of all."""
+    m = np.asarray(mag, float)
+    if len(m) < 3 or m.max() <= 0:
+        return []
+    i = np.where((m[1:-1] > m[:-2]) & (m[1:-1] >= m[2:]))[0] + 1
+    fm, z = np.asarray(f_modes, float), np.asarray(zeta, float); part = np.abs(np.asarray(phi_in, float) * np.asarray(phi_out, float))
+
+    def main(x):
+        g = part / np.sqrt((fm ** 2 - x ** 2) ** 2 + (2 * z * fm * x) ** 2); at = np.abs(fm - x) <= np.maximum(4.0 * z, 0.02) * fm
+        if np.any(at & (part > 1e-6 * part.max())):
+            g = np.where(at, g, -1.0)
+        return int(np.argmax(g)) + 1
+    return [(float(freqs[k]), float(m[k]), main(float(freqs[k]))) for k in i if m[k] >= floor * m.max()]
+
+
+def _perm_frf_points(scn):
+    try:
+        d = json.loads(scn.get("perm_frf_points", "") or "{}")
+    except Exception:
+        d = {}
+    return dict(hit=d.get("hit"), resp=list(d.get("resp") or []))
+
+
+def _perm_frf_node(P, x, what):
+    d = np.linalg.norm(P - np.asarray(x, float)[None, :], axis=1); k = int(np.argmin(d))
+    if d[k] > 1e-2 * max(float(np.linalg.norm(P.max(0) - P.min(0))), 1e-9):
+        raise RuntimeError(f"the {what} ({x[0]:.2f}, {x[1]:.2f}, {x[2]:.2f}) is not on the model of the last modal analysis: set it again")
+    return k
+
+
+def _perm_frf_unit(z, which):
+    return {'VERTICAL': np.array([0.0, 0.0, 1.0]), 'ALONG': np.asarray(z["ax"], float), 'ACROSS': np.asarray(z["ac"], float)}[which]
+
+
+def perm_frf(context, case="hammer", out_dir=None, log=print):
+    """Frequency response with the settings of the panel, from the modes of the last modal analysis. Writes
+    <case>_frf.csv / .svg (.png with a window), <case>_report.txt, <case>_summary.json. Returns the summary."""
+    scn = context.scene
+    mdir = scn.get("perm_modal_dir", ""); mcase = scn.get("perm_modal_case_done", "")
+    path = os.path.join(mdir, mcase + "_modes.npz")
+    if not mdir or not os.path.isfile(path):
+        raise RuntimeError("no modes: run the modal analysis first")
+    z = np.load(path, allow_pickle=True)
+    P = np.asarray(z["P"], float); f = np.asarray(z["f"], float); R = len(f); U = z["U"]
+    pts = _perm_frf_points(scn)
+    if not pts["hit"]:
+        raise RuntimeError("no hammer point: select a vertex of the model in Edit Mode and press 'Set hammer point'")
+    n_in = _perm_frf_node(P, pts["hit"], "hammer point")
+    n_out = [_perm_frf_node(P, x, f"response point {i+1}") for i, x in enumerate(pts["resp"])] or [n_in]
+    names = [f"R{i+1}" for i in range(len(pts["resp"]))] or ["at the hammer point"]
+    di, do = _perm_frf_unit(z, scn.perm_frf_dir_in), _perm_frf_unit(z, scn.perm_frf_dir_out)
+    phi_in = np.asarray(U[:, n_in, :], float) @ di
+    phi_out = np.stack([np.asarray(U[:, k, :], float) @ do for k in n_out], axis=1)
+    zeta = perm_mode_damping(scn.perm_frf_zeta_modes, scn.perm_frf_zeta, R)
+    lo = max(float(scn.perm_frf_lo), 0.0); hi = float(scn.perm_frf_hi) or float(f.max()); step = float(scn.perm_frf_step)
+    if not hi > lo:
+        raise RuntimeError("frequency range: 'To' must be above 'From' (To = 0: up to the highest computed mode)")
+    if (hi - lo) / step > 200000:
+        raise RuntimeError("frequency range: more than 200,000 steps, give a larger step")
+    keep = f > 1e-3                                         # a rigid-body mode of an unsupported model has no resonance
+    fr = perm_frf_grid(f[keep], zeta[keep], lo, hi, step)
+    if lo == 0.0:
+        fr = fr[fr > 0.0]
+    q = scn.perm_frf_quantity; qn, qu, qd = PERM_FRF_Q[q]
+    H = perm_frf_compute(f[keep], zeta[keep], phi_in[keep], phi_out[keep], fr, q)
+    mag = np.abs(H)
+    warn = []
+    if hi > 0.8 * f.max():
+        warn.append(f"the highest computed mode is {f.max():.2f} Hz and the curve goes to {hi:.2f} Hz: the modes above are left out, "
+                    f"so the curve is less reliable above about {0.8*f.max():.1f} Hz; compute more modes to cover it")
+    if float(scn.get("perm_modal_shift_done", 0.0)) > 0:
+        warn.append(f"the modal analysis looked for modes near {scn.get('perm_modal_shift_done'):.2f} Hz: lower modes may be missing")
+    if not keep.all():
+        warn.append(f"{int((~keep).sum())} rigid-body mode(s) near 0 Hz left out")
+    peaks = [perm_frf_peaks(fr, mag[p], f, zeta, np.where(keep, phi_in, 0.0), phi_out[:, p]) for p in range(len(n_out))]
+    dirs = {'VERTICAL': "vertical", 'ALONG': "along the span", 'ACROSS': "across the span"}
+    sm = dict(case=case, modal_case=mcase, n_modes=R, f_modes=[float(v) for v in f], zeta_pct=[float(v * 100) for v in zeta], quantity=q,
+              unit=qu, direction_in=scn.perm_frf_dir_in, direction_out=scn.perm_frf_dir_out, hammer=[float(v) for v in P[n_in]],
+              responses=[[float(v) for v in P[k]] for k in n_out], names=names, range=[lo, hi], step=step,
+              peaks=[[list(p) for p in pk[:40]] for pk in peaks], warning="; ".join(warn), files=[])
+    out_dir = out_dir or os.path.join(_perm_results_dir(scn), "frequency_response_" + case)
+    os.makedirs(out_dir, exist_ok=True); base = os.path.join(out_dir, case)
+    with open(base + "_frf.csv", "w", encoding="utf-8") as fh:
+        fh.write("frequency_hz," + ",".join(f"{n.replace(' ', '_')}_magnitude,{n.replace(' ', '_')}_real,{n.replace(' ', '_')}_imag" for n in names) + "\n")
+        for i in range(len(fr)):
+            fh.write(f"{fr[i]:.6f}," + ",".join(f"{mag[p, i]:.8g},{H[p, i].real:.8g},{H[p, i].imag:.8g}" for p in range(len(names))) + "\n")
+    d = dict(fr=fr, mag=mag, names=names, f_modes=f, quantity=q, title=f"{qn} ({qu}), hammer {dirs[scn.perm_frf_dir_in]}, response {dirs[scn.perm_frf_dir_out]}",
+             ylabel=f"{qn} ({qu})", lo=lo, hi=hi, case=case)
+    log_y = scn.perm_frf_scale == 'LOG'
+    perm_frf_svg(base + "_frf.svg", d, log_y)
+    sm["files"] = [case + "_frf.csv", case + "_frf.svg"]
+    try:
+        if perm_frf_png(base + "_frf.png", d, log_y):
+            sm["files"].append(case + "_frf.png")
+    except Exception as e:
+        log(f"[PERM frequency response] no PNG picture ({e}); the SVG has the same content")
+    L = [f"PERM {PERM_VERSION} frequency response '{case}'",
+         f"modes: case '{mcase}', {R} modes, {f.min():.3f} to {f.max():.3f} Hz",
+         f"{qn} ({qd}, {qu}); force {dirs[scn.perm_frf_dir_in]} at ({P[n_in][0]:.3f}, {P[n_in][1]:.3f}, {P[n_in][2]:.3f}) m; response {dirs[scn.perm_frf_dir_out]}"]
+    L += [f"   {nm}: ({P[k][0]:.3f}, {P[k][1]:.3f}, {P[k][2]:.3f}) m" for nm, k in zip(names, n_out)]
+    L += [f"damping: {scn.perm_frf_zeta:g} % of critical" + (f", modes {scn.perm_frf_zeta_modes}" if scn.perm_frf_zeta_modes.strip() else "")
+          + " (typed in; the model does not compute damping)", ""]
+    L += ["mode   f (Hz)   damping %   modal mass at the hammer point (kg)   peak of this mode alone (" + qu + "): " + ", ".join(names)]
+    for r in range(R):
+        if not keep[r]:
+            continue
+        pk1 = abs(perm_frf_compute(f[r:r+1], zeta[r:r+1], phi_in[r:r+1], phi_out[r:r+1], f[r:r+1], q))[:, 0]
+        mm = f"{1.0/phi_in[r]**2:14,.0f}" if abs(phi_in[r]) > 1e-6 * max(np.abs(phi_in).max(), 1e-30) else "   not excited"
+        L.append(f"{r+1:4d}  {f[r]:8.3f}  {zeta[r]*100:7.2f}   {mm}                 " + "  ".join(f"{v:.4g}" for v in pk1))
+    for nm, pk in zip(names, peaks):
+        L += ["", f"Peaks of the curve {nm}: (Hz, {qu}, main mode)"] + [f"   {a:8.3f}   {b:.5g}   mode {c}" for a, b, c in pk[:40]]
+    L += [""] + ["NOTE: " + w for w in warn]
+    L += ["Superposition of the computed modes; linear, viscous damping per mode. The modes that were not computed are left out."]
+    open(base + "_report.txt", "w", encoding="utf-8").write("\n".join(L) + "\n")
+    sm["files"].append(case + "_report.txt")
+    json.dump(sm, open(base + "_summary.json", "w", encoding="utf-8"), indent=1)
+    scn["perm_frf_summary"] = json.dumps(sm); scn["perm_frf_dir"] = out_dir
+    _PERM_FRF_CACHE.clear(); _PERM_FRF_CACHE[(out_dir, case)] = d
+    log(f"[PERM frequency response] '{case}': {len(names)} curve(s), {len(fr):,} frequencies from {fr[0]:.2f} to {fr[-1]:.2f} Hz; largest "
+        f"{mag.max():.4g} {qu} at {fr[int(np.argmax(mag.max(axis=0)))]:.3f} Hz; results in {out_dir}")
+    return sm
+
+
+def _perm_frf_data(scn):
+    """The data of the last frequency response for the drawing (read back from its files after a restart)."""
+    out_dir = scn.get("perm_frf_dir", "")
+    if not out_dir:
+        return None
+    try:
+        sm = json.loads(scn.get("perm_frf_summary", "") or "{}")
+        key = (out_dir, sm["case"])
+        if key not in _PERM_FRF_CACHE:
+            a = np.genfromtxt(os.path.join(out_dir, sm["case"] + "_frf.csv"), delimiter=",", skip_header=1, ndmin=2)
+            qn, qu, _ = PERM_FRF_Q[sm["quantity"]]; dirs = {'VERTICAL': "vertical", 'ALONG': "along the span", 'ACROSS': "across the span"}
+            _PERM_FRF_CACHE[key] = dict(fr=a[:, 0], mag=a[:, 1::3].T, names=sm["names"], f_modes=np.array(sm["f_modes"]), quantity=sm["quantity"],
+                                        title=f"{qn} ({qu}), hammer {dirs[sm['direction_in']]}, response {dirs[sm['direction_out']]}",
+                                        ylabel=f"{qn} ({qu})", lo=sm["range"][0], hi=sm["range"][1], case=sm["case"])
+        return _PERM_FRF_CACHE[key]
+    except Exception:
+        _PERM_FRF_CACHE[(out_dir, "")] = None
+        return None
+
+
+def _perm_pow10(e) -> str:
+    return "10" + "".join("⁰¹²³⁴⁵⁶⁷⁸⁹"[int(c)] if c.isdigit() else "⁻" for c in str(int(e)))
+
+
+def _perm_frf_axes(d, log_y):
+    """Range and ticks of the drawing: (x0, x1, y0, y1, x ticks, [(y, label)], function y -> 0..1)."""
+    x0, x1 = float(d["lo"]), float(d["hi"]); top = float(d["mag"].max()) or 1.0
+    xt = [(v, f"{v:g}") for v in _perm_nice_ticks(x0, x1, 8)]
+    if log_y:
+        pos = d["mag"][d["mag"] > 0]
+        e1 = math.ceil(math.log10(top) + 1e-9); e0 = max(math.floor(math.log10(float(np.percentile(pos, 1)))), e1 - 6) if len(pos) else e1 - 3
+        e0 = min(e0, e1 - 1)
+        yt = [(10.0 ** e, _perm_pow10(e)) for e in range(int(e0), int(e1) + 1)]
+        return x0, x1, 10.0 ** e0, 10.0 ** e1, xt, yt, lambda v: (np.log10(np.maximum(v, 10.0 ** e0)) - e0) / (e1 - e0)
+    y1 = 1.08 * top
+    return x0, x1, 0.0, y1, xt, [(v, f"{v:.3g}") for v in _perm_nice_ticks(0.0, y1, 5)], lambda v: np.asarray(v, float) / y1
+
+
+def perm_frf_svg(path, d, log_y=True):
+    """The curves as an SVG file (a drawing that Word, Inkscape and browsers open at any size)."""
+    import html
+    W, H, L_, R_, T_, B_ = 900, 480, 92, 24, 62, 62
+    x0, x1, y0, y1, xt, yt, ny = _perm_frf_axes(d, log_y)
+    X = lambda v: L_ + (np.asarray(v, float) - x0) / (x1 - x0) * (W - L_ - R_)
+    Y = lambda v: H - B_ - ny(v) * (H - T_ - B_)
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="Arial, Helvetica, sans-serif" font-size="13">',
+         f'<rect width="{W}" height="{H}" fill="#ffffff"/>',
+         f'<text x="{L_}" y="24" font-size="15" font-weight="bold" fill="#222">{html.escape(d["title"])}</text>']
+    for v, t in xt:
+        o.append(f'<line x1="{X(v):.1f}" y1="{T_}" x2="{X(v):.1f}" y2="{H-B_}" stroke="#e8e8e8"/><text x="{X(v):.1f}" y="{H-B_+18}" text-anchor="middle" fill="#444">{t}</text>')
+    for v, t in yt:
+        o.append(f'<line x1="{L_}" y1="{Y(v):.1f}" x2="{W-R_}" y2="{Y(v):.1f}" stroke="#e8e8e8"/><text x="{L_-8}" y="{Y(v)+4:.1f}" text-anchor="end" fill="#444">{t}</text>')
+    last = -99.0                                            # computed natural frequencies: ticks at the top, numbered where there is room
+    for r, fm in enumerate(d["f_modes"]):
+        if x0 <= fm <= x1:
+            o.append(f'<line x1="{X(fm):.1f}" y1="{T_}" x2="{X(fm):.1f}" y2="{T_+8}" stroke="#777"/>')
+            if X(fm) - last > 17:
+                o.append(f'<text x="{X(fm):.1f}" y="{T_-5}" text-anchor="middle" font-size="11" fill="#666">{r+1}</text>'); last = float(X(fm))
+    o.append(f'<text x="{L_-8}" y="{T_-5}" text-anchor="end" font-size="11" fill="#666">mode</text>')
+    o.append(f'<rect x="{L_}" y="{T_}" width="{W-L_-R_}" height="{H-T_-B_}" fill="none" stroke="#888"/>')
+    o.append(f'<text x="{(L_+W-R_)/2:.0f}" y="{H-16}" text-anchor="middle" fill="#222">Frequency (Hz)</text>')
+    o.append(f'<text transform="translate(24,{(T_+H-B_)/2:.0f}) rotate(-90)" text-anchor="middle" fill="#222">{html.escape(d["ylabel"])}</text>')
+    for k, nm in enumerate(d["names"]):
+        c = PERM_FRF_COLORS[k % len(PERM_FRF_COLORS)]; yv = Y(d["mag"][k]); xv = X(d["fr"])
+        o.append('<polyline points="' + " ".join(f"{a:.1f},{b:.1f}" for a, b in zip(xv, yv)) + f'" fill="none" stroke="{c}" stroke-width="1.8" stroke-linejoin="round"/>')
+        if len(d["names"]) > 1:
+            lx = W - R_ - 62 * (len(d["names"]) - k)
+            o.append(f'<line x1="{lx}" y1="20" x2="{lx+22}" y2="20" stroke="{c}" stroke-width="2.5"/><text x="{lx+27}" y="24" fill="#222">{html.escape(nm)}</text>')
+    o.append("</svg>")
+    open(path, "w", encoding="utf-8").write("\n".join(o))
+
+
+def _perm_hex(c, a=1.0):
+    return (int(c[1:3], 16) / 255.0, int(c[3:5], 16) / 255.0, int(c[5:7], 16) / 255.0, a)
+
+
+def perm_frf_draw(x0, y0, w, h, d, ui=1.0, light=False, mode=0, log_y=True):
+    """The curves in the box (x0, y0, w, h) in pixels, for the 3D view and for the PNG file."""
+    import gpu
+    sh = _perm_uniform_shader()
+    if sh is None:
+        return
+    if light:
+        BG, INK, MUT, GRID, SEL = (1, 1, 1, 1), (0.12, 0.14, 0.16, 1), (0.35, 0.39, 0.43, 1), (0.89, 0.9, 0.91, 1), (0.85, 0.1, 0.05, 1)
+        cols = [_perm_hex(c) for c in PERM_FRF_COLORS]
+    else:
+        BG, INK, MUT, GRID, SEL = (0, 0, 0, 0.66), (1, 1, 1, 1), (0.78, 0.8, 0.82, 1), (1, 1, 1, 0.13), (1.0, 0.45, 0.3, 1)
+        cols = [(0.40, 0.68, 1.0, 1), (1.0, 0.62, 0.32, 1), (0.45, 0.85, 0.55, 1), (0.78, 0.62, 1.0, 1), (0.95, 0.85, 0.35, 1), (0.40, 0.88, 0.92, 1), (1.0, 0.55, 0.72, 1), (0.85, 0.85, 0.85, 1)]
+    gpu.state.blend_set('ALPHA')
+    _perm_draw_rect(sh, x0, y0, x0 + w, y0 + h, BG)
+    ax0, ax1, ay0, ay1 = x0 + 74 * ui, x0 + w - 16 * ui, y0 + 44 * ui, y0 + h - 48 * ui
+    fx0, fx1, _, _, xt, yt, ny = _perm_frf_axes(d, log_y)
+    tx = lambda v: ax0 + (ax1 - ax0) * (np.asarray(v, float) - fx0) / (fx1 - fx0)
+    ty = lambda v: ay0 + (ay1 - ay0) * np.clip(ny(v), 0.0, 1.0)
+    _perm_gpu_text(x0 + 14 * ui, y0 + h - 20 * ui, d["title"], 13 * ui, INK)
+    gpu.state.blend_set('ALPHA')                            # drawing text switches the blending off
+    _perm_gpu_lines(sh, [((float(tx(v)), ay0), (float(tx(v)), ay1)) for v, _ in xt] + [((ax0, float(ty(v))), (ax1, float(ty(v)))) for v, _ in yt], 1.0 * ui, GRID)
+    for v, t in xt:
+        _perm_gpu_text(float(tx(v)), ay0 - 15 * ui, t, 11 * ui, MUT, "center")
+    for v, t in yt:
+        _perm_gpu_text(ax0 - 6 * ui, float(ty(v)) - 4 * ui, t, 11 * ui, MUT, "right")
+    _perm_gpu_lines(sh, [((ax0, ay0), (ax1, ay0)), ((ax0, ay0), (ax0, ay1))], 1.2 * ui, MUT)
+    _perm_gpu_text((ax0 + ax1) / 2, y0 + 10 * ui, "Frequency (Hz)", 11 * ui, MUT, "center")
+    _perm_gpu_text(ax0 - 6 * ui, ay1 + 10 * ui, "mode", 10 * ui, MUT, "right")
+    last = -1e9                                             # numbers of the modes: where there is room; the chosen mode always
+    smode = float(tx(d["f_modes"][mode - 1])) if 1 <= mode <= len(d["f_modes"]) else -1e9
+    for r, fm in enumerate(d["f_modes"]):
+        if not fx0 <= fm <= fx1:
+            continue
+        px = float(tx(fm)); sel = r + 1 == mode
+        _perm_gpu_lines(sh, [((px, ay0 if sel else ay1 - 7 * ui), (px, ay1))], (1.6 if sel else 1.2) * ui, SEL if sel else MUT)
+        if sel or (px - last > 16 * ui and abs(px - smode) > 16 * ui):
+            _perm_gpu_text(px, ay1 + 5 * ui, str(r + 1), (12 if sel else 10) * ui, SEL if sel else MUT, "center"); last = px
+    fr = np.asarray(d["fr"], float)
+    for k, nm in enumerate(d["names"]):
+        X, Y = tx(fr), ty(d["mag"][k])
+        px = np.floor((X - ax0) / max(ui, 0.5)).astype(int)     # lowest and highest value per pixel column: the peaks are kept
+        cut = np.r_[0, np.where(np.diff(px))[0] + 1, len(px)]; pts = []
+        for a, b in zip(cut[:-1], cut[1:]):
+            i0, i1 = a + int(np.argmin(Y[a:b])), a + int(np.argmax(Y[a:b]))
+            pts += [(float(X[i]), float(Y[i])) for i in sorted({i0, i1})]
+        _perm_gpu_lines(sh, list(zip(pts[:-1], pts[1:])), 1.8 * ui, cols[k % len(cols)])
+        if len(d["names"]) > 1:
+            lx = x0 + w - 16 * ui - 44 * ui * (len(d["names"]) - k)
+            _perm_gpu_lines(sh, [((lx, y0 + h - 15 * ui), (lx + 14 * ui, y0 + h - 15 * ui))], 2.5 * ui, cols[k % len(cols)])
+            _perm_gpu_text(lx + 18 * ui, y0 + h - 20 * ui, nm, 12 * ui, INK)
+    gpu.state.blend_set('NONE')
+
+
+def perm_frf_png(path, d, log_y=True, W=1800, H=960) -> bool:
+    """The same drawing as a PNG file. Needs Blender with a window (the drawing uses the graphics card)."""
+    if bpy.app.background:
+        return False
+    import gpu
+    off = gpu.types.GPUOffScreen(W, H)
+    try:
+        with off.bind():
+            fb = gpu.state.active_framebuffer_get(); fb.clear(color=(1.0, 1.0, 1.0, 1.0))
+            with gpu.matrix.push_pop():
+                gpu.matrix.load_matrix(Matrix.Identity(4))
+                gpu.matrix.load_projection_matrix(Matrix(((2.0 / W, 0, 0, -1.0), (0, 2.0 / H, 0, -1.0), (0, 0, 1, 0), (0, 0, 0, 1))))
+                perm_frf_draw(0, 0, W, H, d, ui=2.2, light=True, log_y=log_y)
+            buf = fb.read_color(0, 0, W, H, 4, 0, 'UBYTE')
+    finally:
+        off.free()
+    a = np.array(buf.to_list(), dtype=np.uint8).reshape(H, W, 4)[::-1, :, :3]
+    perm_png_write(path, a)
+    return True
+
+
+# ---------------------------------------------------------------- drawing in the 3D view
+def _perm_mode_draw_overlay():
+    """POST_PIXEL handler: the name of the moving mode with its colour scale, the spectrum, the hammer and response points."""
+    try:
+        context = bpy.context; scn = context.scene; region = context.region; rv3d = context.region_data
+        if region is None or rv3d is None or not hasattr(scn, "perm_frf_show"):
+            return
+        st = scn.get("perm_mode_state"); show = scn.perm_frf_show and scn.get("perm_frf_dir"); pts = scn.get("perm_frf_points")
+        if not (st or show or (pts and scn.perm_frf_show_points)):
+            return
+        ui = context.preferences.system.ui_scale or 1.0
+        sh = _perm_uniform_shader()
+        if sh is None:
+            return
+        import gpu
+        x0, y0 = 64 * ui, 16 * ui
+        if pts and scn.perm_frf_show_points:
+            p = _perm_frf_points(scn); L = [("H", p["hit"], (1.0, 0.25, 0.15, 1))] if p["hit"] else []
+            L += [(f"R{i+1}", x, (0.35, 0.65, 1.0, 1)) for i, x in enumerate(p["resp"])]
+            if L:
+                sx, sy, ok = _perm_project(np.array([x for _, x, _ in L], float), np.array(rv3d.perspective_matrix), region.width, region.height)
+                gpu.state.blend_set('ALPHA')
+                for (nm, _x, c), a, b, k in zip(L, sx, sy, ok):
+                    if k:
+                        gpu.state.blend_set('ALPHA')
+                        _perm_gpu_disc(sh, a, b, 6.5 * ui, (0, 0, 0, 0.85)); _perm_gpu_disc(sh, a, b, 5.0 * ui, c)
+                        _perm_draw_rect(sh, a + 8 * ui, b - 3 * ui, a + (8 + 9 * len(nm) + 6) * ui, b + 13 * ui, (0, 0, 0, 0.6))
+                        _perm_gpu_text(a + 11 * ui, b + 1 * ui, nm, 12 * ui, (1, 1, 1, 1))
+                gpu.state.blend_set('NONE')
+        items = scn.perm_mode_items; j = scn.perm_mode_index
+        if st and 0 <= j < len(items):
+            it = items[j]; h = 46 * ui if scn.perm_mode_colors != 'NONE' else 28 * ui; w = 430 * ui
+            gpu.state.blend_set('ALPHA'); _perm_draw_rect(sh, x0, y0, x0 + w, y0 + h, (0, 0, 0, 0.66))
+            _perm_gpu_text(x0 + 12 * ui, y0 + h - 19 * ui, f"Mode {it.mode}:  {it.freq:.3f} Hz,  {it.direction}", 14 * ui, (1, 1, 1, 1))
+            _perm_gpu_text(x0 + w - 12 * ui, y0 + h - 18 * ui, perm_mode_speed_text(it.freq, scn.perm_mode_period), 11 * ui, (0.8, 0.82, 0.85, 1), "right")
+            gpu.state.blend_set('ALPHA')
+            if scn.perm_mode_colors != 'NONE':
+                n = 40; bx, bw = x0 + 86 * ui, 190 * ui
+                for i in range(n):
+                    t = (i + 0.5) / n
+                    c = [float(np.interp(t, [a for a, _ in PERM_MODE_RAMP], [b[q] for _, b in PERM_MODE_RAMP])) for q in range(3)]
+                    _perm_draw_rect(sh, bx + bw * i / n, y0 + 8 * ui, bx + bw * (i + 1) / n + 0.5, y0 + 17 * ui, (*[v ** (1 / 2.2) for v in c], 1))
+                _perm_gpu_text(bx - 6 * ui, y0 + 8 * ui, "no movement", 11 * ui, (0.8, 0.82, 0.85, 1), "right")
+                _perm_gpu_text(bx + bw + 6 * ui, y0 + 8 * ui, "largest movement", 11 * ui, (0.8, 0.82, 0.85, 1))
+            gpu.state.blend_set('NONE'); y0 += h + 8 * ui
+        if show:
+            d = _perm_frf_data(scn)
+            if d is not None:
+                w = min(640 * ui, region.width - x0 - 20 * ui); h = min(300 * ui, 0.45 * region.height)
+                if w > 260 * ui and h > 150 * ui:
+                    perm_frf_draw(x0, y0, w, h, d, ui=ui, mode=(items[j].mode if 0 <= j < len(items) else 0), log_y=scn.perm_frf_scale == 'LOG')
+    except Exception as e:
+        print(f"[PERM modal] drawing: {e}")
+
+
+def _perm_mode_pardiso() -> bool:
+    """Is the package pypardiso (Intel MKL PARDISO) installed in this Blender? Looked up once."""
+    if "pardiso" not in _PERM_MODE_FLAGS:
+        import importlib.util
+        try:
+            _PERM_MODE_FLAGS["pardiso"] = importlib.util.find_spec("pypardiso") is not None
+        except Exception:
+            _PERM_MODE_FLAGS["pardiso"] = False
+    return _PERM_MODE_FLAGS["pardiso"]
+
+
+def _perm_mode_redraw(self=None, context=None):
+    for win in (bpy.context.window_manager.windows if bpy.context.window_manager else []):
+        for area in win.screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+# ---------------------------------------------------------------- commands
+class PERM_ModeItem(bpy.types.PropertyGroup):
+    mode: bpy.props.IntProperty()
+    freq: bpy.props.FloatProperty()
+    direction: bpy.props.StringProperty()
+    eff: bpy.props.FloatProperty()
+
+
+class PERM_UL_Modes(bpy.types.UIList):
+    """Computed modes: number, frequency, main direction, effective mass in that direction"""
+    bl_idname = "PERM_UL_modes"
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        sp = layout.split(factor=0.13, align=True); sp.label(text=str(item.mode))
+        sp = sp.split(factor=0.42, align=True); sp.label(text=f"{item.freq:.3f}")
+        sp = sp.split(factor=0.60, align=True); sp.label(text=item.direction)
+        sp.label(text=f"{item.eff:.0f} %")
+
+
+class PERM_OT_ModePlay(bpy.types.Operator):
+    """Play the mode chosen in the list: the bridge moves in this mode, again and again. The model itself is hidden meanwhile"""
+    bl_idname = "perm.mode_play"
+    bl_label = "Play mode"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        scn = context.scene
+        try:
+            if _perm_mode_state(scn) and _perm_mode_playing(context):
+                bpy.ops.screen.animation_play()             # a second press: pause
+                return {'FINISHED'}
+            nm = perm_mode_play(context, scn.perm_mode_index + 1)
+        except Exception as e:
+            if not isinstance(e, RuntimeError):
+                import traceback; traceback.print_exc()
+            self.report({'ERROR'}, str(e)); return {'CANCELLED'}
+        self.report({'INFO'}, f"shown: {nm}")
+        return {'FINISHED'}
+
+
+class PERM_OT_ModeStep(bpy.types.Operator):
+    """Previous or next mode of the list"""
+    bl_idname = "perm.mode_step"
+    bl_label = "Previous / next mode"
+    bl_options = {'REGISTER'}
+    step: bpy.props.IntProperty(default=1)
+
+    def execute(self, context):
+        scn = context.scene; n = len(scn.perm_mode_items)
+        if not n:
+            self.report({'ERROR'}, "no modes: run the modal analysis first"); return {'CANCELLED'}
+        scn.perm_mode_index = (scn.perm_mode_index + self.step) % n
+        return {'FINISHED'}
+
+
+class PERM_OT_ModeStop(bpy.types.Operator):
+    """End the animation and show the model again, as it was before"""
+    bl_idname = "perm.mode_stop"
+    bl_label = "Stop, show the model"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        if not perm_mode_stop(context):
+            self.report({'INFO'}, "no mode is shown"); return {'CANCELLED'}
+        _perm_mode_redraw()
+        return {'FINISHED'}
+
+
+class PERM_OT_ModeReload(bpy.types.Operator):
+    """Fill the list from the last modal analysis stored in this file"""
+    bl_idname = "perm.mode_reload"
+    bl_label = "Show the last results"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        if not _perm_mode_fill(context.scene):
+            self.report({'ERROR'}, "this file has no modal analysis"); return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class PERM_OT_FRFPoint(bpy.types.Operator):
+    """Take the selected vertex (of several: the one nearest to their middle) as the hammer point or as a response point"""
+    bl_idname = "perm.frf_point"
+    bl_label = "Hammer / response point"
+    bl_options = {'REGISTER', 'UNDO'}
+    kind: bpy.props.EnumProperty(items=[('HIT', "Hammer point", ""), ('RESP', "Response point", ""), ('REMOVE', "Remove the last response point", ""),
+                                        ('CLEAR', "Remove all points", "")], default='HIT')
+
+    @classmethod
+    def description(cls, context, props):
+        return {'HIT': "The hammer hits at the selected vertex (of several: the one nearest to their middle)",
+                'RESP': "Add a point where the response is read, at the selected vertex",
+                'REMOVE': "Remove the last response point", 'CLEAR': "Remove the hammer point and all response points"}[props.kind]
+
+    def execute(self, context):
+        scn = context.scene; p = _perm_frf_points(scn)
+        if self.kind in ('REMOVE', 'CLEAR'):
+            if self.kind == 'CLEAR':
+                p = dict(hit=None, resp=[])
+            elif p["resp"]:
+                p["resp"].pop()
+            scn["perm_frf_points"] = json.dumps(p); _perm_mode_redraw(); return {'FINISHED'}
+        if self.kind == 'RESP' and len(p["resp"]) >= PERM_FRF_MAX_POINTS:
+            self.report({'ERROR'}, f"at most {PERM_FRF_MAX_POINTS} response points"); return {'CANCELLED'}
+        if _perm_mode_state(scn):
+            self.report({'ERROR'}, "a mode is shown and the model is hidden: press 'Stop, show the model' first"); return {'CANCELLED'}
+        obj, was_edit = _perm_lp_enter(self, context)
+        if obj is None:
+            return {'CANCELLED'}
+        nv = len(obj.data.vertices); sel = np.zeros(nv, bool); obj.data.vertices.foreach_get("select", sel)
+        co = np.empty(nv * 3, np.float32); obj.data.vertices.foreach_get("co", co)
+        if was_edit:
+            bpy.ops.object.mode_set(mode='EDIT')
+        if not sel.any():
+            self.report({'ERROR'}, "no vertex selected: select one in Edit Mode"); return {'CANCELLED'}
+        M = np.array(obj.matrix_world); W = co.reshape(nv, 3)[sel].astype(float) @ M[:3, :3].T + M[:3, 3]
+        x = [float(v) for v in W[int(np.argmin(np.linalg.norm(W - W.mean(axis=0), axis=1)))]]
+        if self.kind == 'HIT':
+            p["hit"] = x
+        else:
+            p["resp"].append(x)
+        scn["perm_frf_points"] = json.dumps(p); _perm_mode_redraw()
+        self.report({'INFO'}, f"{'hammer point' if self.kind == 'HIT' else 'response point R' + str(len(p['resp']))}: ({x[0]:.2f}, {x[1]:.2f}, {x[2]:.2f}) m")
+        return {'FINISHED'}
+
+
+class PERM_OT_FRF(bpy.types.Operator):
+    """Frequency response of the model at the response points for a hit at the hammer point, from the modes of the last
+    modal analysis. Writes the curve (CSV, SVG, PNG) and a report"""
+    bl_idname = "perm.frf"
+    bl_label = "Calculate the spectrum"
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        scn = context.scene
+        try:
+            sm = perm_frf(context, case="".join(c if c.isalnum() or c in " _-." else "_" for c in (scn.perm_frf_case.strip() or "hammer")))
+        except Exception as e:
+            if not isinstance(e, RuntimeError):
+                import traceback; traceback.print_exc()
+            self.report({'ERROR'}, f"frequency response: {e}"); return {'CANCELLED'}
+        scn.perm_frf_show = True; _perm_mode_redraw()
+        best = max((p for pk in sm["peaks"] for p in pk), key=lambda q: q[1], default=None)
+        self.report({'WARNING'} if sm["warning"] else {'INFO'},
+                    (f"largest peak {best[1]:.4g} {sm['unit']} at {best[0]:.3f} Hz" if best else "no peak in this range")
+                    + (f"; NOTE: {sm['warning']}" if sm["warning"] else ""))
+        return {'FINISHED'}
+
+
+class PERM_OT_ModalFolder(bpy.types.Operator):
+    """Open the folder with the files of the last run"""
+    bl_idname = "perm.modal_folder"
+    bl_label = "Open the results folder"
+    which: bpy.props.EnumProperty(items=[('MODAL', "Modes", ""), ('FRF', "Spectrum", "")], default='MODAL')
+
+    def execute(self, context):
+        p = context.scene.get("perm_modal_dir" if self.which == 'MODAL' else "perm_frf_dir", "")
+        if not p or not os.path.isdir(p):
+            self.report({'ERROR'}, "no results yet"); return {'CANCELLED'}
+        if not bpy.app.background:
+            bpy.ops.wm.path_open(filepath=p)
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------- panel
+class PERM_PT_ModalPanel(bpy.types.Panel):
+    bl_label = "PERM Modal Analysis"
+    bl_idname = "PERM_PT_modal_analysis"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = 'PERM'
+
+    def draw(self, context):
+        lay = self.layout; scn = context.scene
+        src = _perm_resolve_source(context)
+        lay.label(text=f"Model: {src.name}" if src is not None else "Select the mesh to analyse", icon='PHYSICS' if src is not None else 'ERROR')
+        # 1. modes
+        box = lay.box(); box.label(text="1. Natural frequencies", icon='RNDCURVE')
+        _perm_label_wrapped(box, "Uses the materials, sections and supports of PERM Solver. Linear elastic, mass from the densities.", icon='INFO')
+        col = box.column(align=True)
+        col.prop(scn, "perm_modal_case"); col.prop(scn, "perm_modal_n"); col.prop(scn, "perm_modal_shift"); col.prop(scn, "perm_modal_shapes")
+        if src is not None and len(src.data.vertices) > 100000 and not _perm_mode_pardiso():
+            _perm_label_wrapped(box, "Large model: the solution with SciPy alone needs more than 8 GB of free memory. "
+                                "The package PyPardiso, where installed, is used by itself and needs less", icon='INFO')
+        box.operator("perm.modal", icon='PLAY')
+        if not len(scn.perm_mode_items):
+            if scn.get("perm_modal_rows"):
+                box.operator("perm.mode_reload", icon='FILE_REFRESH')
+            return
+        row = box.row(align=True)
+        row.label(text=f"Case '{scn.get('perm_modal_case_done', '')}', mass {scn.get('perm_modal_mass', 0.0):,.0f} kg")
+        row.operator("perm.modal_folder", text="", icon='FILE_FOLDER').which = 'MODAL'
+        hd = box.split(factor=0.13, align=True); hd.label(text="No."); hd = hd.split(factor=0.42, align=True); hd.label(text="f (Hz)")
+        hd = hd.split(factor=0.60, align=True); hd.label(text="direction"); hd.label(text="mass")
+        box.template_list("PERM_UL_modes", "", scn, "perm_mode_items", scn, "perm_mode_index", rows=6, maxrows=12)
+        # 2. animation
+        on = bool(scn.get("perm_mode_state")); box = lay.box(); box.label(text="2. Mode shape animation", icon='ANIM')
+        if _perm_mode_object(scn) is None:
+            _perm_label_wrapped(box, "Run the analysis with 'Mode shapes for the animation' switched on", icon='INFO')
+        else:
+            it = scn.perm_mode_items[min(scn.perm_mode_index, len(scn.perm_mode_items) - 1)]
+            playing = on and _perm_mode_playing(context)
+            row = box.row(align=True); row.scale_y = 1.3
+            row.operator("perm.mode_step", text="", icon='TRIA_LEFT').step = -1
+            row.operator("perm.mode_play", text=f"Pause mode {it.mode}" if playing else f"Play mode {it.mode}", icon='PAUSE' if playing else 'PLAY', depress=playing)
+            row.operator("perm.mode_step", text="", icon='TRIA_RIGHT').step = 1
+            if on:
+                box.operator("perm.mode_stop", icon='X')
+            col = box.column(align=True)
+            col.prop(scn, "perm_modal_amp"); col.prop(scn, "perm_mode_period")
+            box.label(text=f"{perm_mode_speed_text(it.freq, scn.perm_mode_period)}")
+            col = box.column(align=True); col.label(text="Colors:")
+            col.row(align=True).prop(scn, "perm_mode_colors", expand=True)
+            if scn.perm_mode_colors != 'NONE':
+                col.prop(scn, "perm_mode_strength", slider=True)
+        # 3. spectrum
+        box = lay.box(); box.label(text="3. Frequency response (spectrum)", icon='FCURVE')
+        p = _perm_frf_points(scn)
+        _perm_label_wrapped(box, "Stop the animation, then select a vertex of the model in Edit Mode:" if on else "Select a vertex of the model in Edit Mode, then:")
+        col = box.column(align=True)
+        col.operator("perm.frf_point", text="Set hammer point", icon='PIVOT_CURSOR').kind = 'HIT'
+        row = col.row(align=True)
+        row.operator("perm.frf_point", text="Add response point", icon='ADD').kind = 'RESP'
+        row.operator("perm.frf_point", text="", icon='REMOVE').kind = 'REMOVE'
+        row.operator("perm.frf_point", text="", icon='TRASH').kind = 'CLEAR'
+        col = box.column(align=True)
+        fmt = lambda x: f"({x[0]:.2f}, {x[1]:.2f}, {x[2]:.2f}) m"
+        col.label(text="H: " + (fmt(p["hit"]) if p["hit"] else "not set"), icon='DOT')
+        for i, x in enumerate(p["resp"]):
+            col.label(text=f"R{i+1}: {fmt(x)}", icon='DOT')
+        if p["hit"] and not p["resp"]:
+            col.label(text="Response: at the hammer point")
+        col = box.column(align=True)
+        col.prop(scn, "perm_frf_dir_in"); col.prop(scn, "perm_frf_dir_out"); col.prop(scn, "perm_frf_quantity")
+        col = box.column(align=True)
+        col.prop(scn, "perm_frf_zeta"); col.prop(scn, "perm_frf_zeta_modes")
+        _perm_label_wrapped(col, "The model does not compute damping: type in measured or assumed values", icon='INFO')
+        col = box.column(align=True)
+        row = col.row(align=True); row.prop(scn, "perm_frf_lo"); row.prop(scn, "perm_frf_hi")
+        col.prop(scn, "perm_frf_step"); col.prop(scn, "perm_frf_case")
+        box.operator("perm.frf", icon='PLAY')
+        if not scn.get("perm_frf_summary"):
+            return
+        row = box.row(align=True)
+        row.prop(scn, "perm_frf_show", toggle=True); row.prop(scn, "perm_frf_show_points", toggle=True)
+        row.operator("perm.modal_folder", text="", icon='FILE_FOLDER').which = 'FRF'
+        box.row(align=True).prop(scn, "perm_frf_scale", expand=True)
+        try:
+            sm = json.loads(scn["perm_frf_summary"])
+        except Exception:
+            return
+        for nm, pk in zip(sm["names"], sm["peaks"]):
+            col = box.column(align=True); col.label(text=f"Peaks {nm} ({sm['unit']}):")
+            for a, b, c in sorted(sorted(pk, key=lambda q: -q[1])[:6]):
+                col.label(text=f"{a:.3f} Hz   {b:.3g}   mode {c}")
+        if sm.get("warning"):
+            _perm_label_wrapped(box, sm["warning"], icon='ERROR')
+
+
+def _perm_register_modal_panel() -> None:
+    global _PERM_MODE_DRAW_HANDLE
+    S = bpy.types.Scene; P_ = bpy.props
+    S.perm_mode_items = P_.CollectionProperty(type=PERM_ModeItem)
+    S.perm_mode_index = P_.IntProperty(name="Mode", default=0, min=0, update=_perm_mode_picked, description="Click a mode to choose it")
+    S.perm_mode_period = P_.FloatProperty(name="Time of one cycle (s)", default=2.0, min=0.2, soft_max=10.0, precision=2, update=_perm_mode_refresh,
+                                          description="How long one swing takes on the screen (the true period is 1/frequency)")
+    S.perm_mode_colors = P_.EnumProperty(name="Colors", default='MOVE', update=_perm_mode_refresh, items=[
+        ('MOVE', "Moving", "Color of the movement at each instant; parts at rest show the texture"),
+        ('STEADY', "Steady", "Color of the largest movement of each point during the cycle"),
+        ('NONE', "Texture", "The model's own look, no colors")])
+    S.perm_mode_strength = P_.FloatProperty(name="Color strength", default=0.8, min=0.0, max=1.0, update=_perm_mode_refresh,
+                                            description="0 = the model's own texture, 1 = colors only")
+    S.perm_frf_case = P_.StringProperty(name="Name", default="hammer", description="Name of this run, used for its folder and files")
+    dirs = [('VERTICAL', "Vertical", "Global Z"), ('ALONG', "Along the span", ""), ('ACROSS', "Across the span", "")]
+    S.perm_frf_dir_in = P_.EnumProperty(name="Hit", items=dirs, default='VERTICAL', description="Direction of the force")
+    S.perm_frf_dir_out = P_.EnumProperty(name="Read", items=dirs, default='VERTICAL', description="Direction in which the response is read")
+    S.perm_frf_quantity = P_.EnumProperty(name="Curve", default='ACC', items=[(k, v[0], v[2]) for k, v in PERM_FRF_Q.items()])
+    S.perm_frf_zeta = P_.FloatProperty(name="Damping (%)", default=2.0, min=0.01, soft_max=10.0, precision=2, description="Damping ratio of all modes, in % of critical")
+    S.perm_frf_zeta_modes = P_.StringProperty(name="Per mode", default="", description="Damping of single modes as mode:percent, for example 1:2.2, 2:1.4")
+    S.perm_frf_lo = P_.FloatProperty(name="From", default=0.0, min=0.0, soft_max=100.0, description="Lowest frequency (Hz)")
+    S.perm_frf_hi = P_.FloatProperty(name="To (Hz)", default=0.0, min=0.0, soft_max=200.0, description="Highest frequency (Hz); 0 = the highest computed mode")
+    S.perm_frf_step = P_.FloatProperty(name="Step (Hz)", default=0.02, min=0.0001, soft_max=1.0, precision=4,
+                                       description="Distance of the points of the curve; around the modes they are closer")
+    S.perm_frf_scale = P_.EnumProperty(name="Scale", default='LOG', items=[('LOG', "Log", "Logarithmic scale"), ('LIN', "Linear", "Linear scale")], update=_perm_mode_redraw)
+    S.perm_frf_show = P_.BoolProperty(name="Show curve", default=False, update=_perm_mode_redraw, description="Draw the curve in the 3D view")
+    S.perm_frf_show_points = P_.BoolProperty(name="Show points", default=True, update=_perm_mode_redraw, description="Mark the hammer point H and the response points in the 3D view")
+    if _PERM_MODE_DRAW_HANDLE is None:
+        try:
+            _PERM_MODE_DRAW_HANDLE = bpy.types.SpaceView3D.draw_handler_add(_perm_mode_draw_overlay, (), 'WINDOW', 'POST_PIXEL')
+        except Exception as e:
+            print(f"[PERM] Could not add the modal overlay: {e}")
+
+
+def _perm_unregister_modal_panel() -> None:
+    global _PERM_MODE_DRAW_HANDLE
+    if _PERM_MODE_DRAW_HANDLE is not None:
+        try:
+            bpy.types.SpaceView3D.draw_handler_remove(_PERM_MODE_DRAW_HANDLE, 'WINDOW')
+        except Exception:
+            pass
+        _PERM_MODE_DRAW_HANDLE = None
+    for k in ("perm_mode_items", "perm_mode_index", "perm_mode_period", "perm_mode_colors", "perm_mode_strength", "perm_frf_case", "perm_frf_dir_in",
+              "perm_frf_dir_out", "perm_frf_quantity", "perm_frf_zeta", "perm_frf_zeta_modes", "perm_frf_lo", "perm_frf_hi", "perm_frf_step",
+              "perm_frf_scale", "perm_frf_show", "perm_frf_show_points"):
+        if hasattr(bpy.types.Scene, k):
+            try:
+                delattr(bpy.types.Scene, k)
+            except Exception:
+                pass
+    _PERM_FRF_CACHE.clear()
+
+
+# =====================================================================================================================
+# LOAD PRESETS (5c). Pedestrian load patterns and a two-axle truck, written as ordinary surface loads
+# (5b) on the selected faces, so that they can be read, selected, changed and cleared there.
+# =====================================================================================================================
+PERM_PSF = 47.880259              # Pa per psf (1 lbf / ft2)
+PERM_KIP = 4448.2216              # N per kip
+
+
+def _perm_lp_faces(obj, only_selected=True):
+    """OBJECT MODE: world corner coordinates of the faces. Returns (face indices, list of (n,3) arrays, centres, areas, unit normals)."""
+    me = obj.data; M = np.array(obj.matrix_world)
+    nv = len(me.vertices); co = np.empty(nv * 3); me.vertices.foreach_get("co", co)
+    W = co.reshape(nv, 3) @ M[:3, :3].T + M[:3, 3]
+    idx, corners = [], []
+    for p in me.polygons:
+        if only_selected and not p.select:
+            continue
+        idx.append(p.index); corners.append(W[list(p.vertices)])
+    cen = np.array([c.mean(0) for c in corners]) if corners else np.zeros((0, 3))
+    area = np.zeros(len(corners)); nrm = np.zeros((len(corners), 3))
+    for k, c in enumerate(corners):
+        a = np.zeros(3)
+        for i in range(1, len(c) - 1):
+            a += 0.5 * np.cross(c[i] - c[0], c[i + 1] - c[0])
+        area[k] = np.linalg.norm(a); nrm[k] = a / area[k] if area[k] > 0 else 0.0
+    return np.array(idx, np.int64), corners, cen, area, nrm
+
+
+def _perm_lp_axes(cen, area):
+    """Span axis (long horizontal direction of the faces), across axis, and the centre (middle of the extents)."""
+    xy = cen[:, :2]; w = area / max(area.sum(), 1e-300)
+    m = (xy * w[:, None]).sum(0); C = ((xy - m) * w[:, None]).T @ (xy - m)
+    val, vec = np.linalg.eigh(C)
+    a = vec[:, int(np.argmax(val))]
+    if a[np.argmax(np.abs(a))] < 0:
+        a = -a
+    ax = np.array([a[0], a[1], 0.0]); ac = np.cross([0.0, 0.0, 1.0], ax)
+    return ax, ac
+
+
+def _perm_lp_fraction(corners, inside, n=4):
+    """Share of the area of each face where inside(points) is True (n x n points on quads, the centre otherwise)."""
+    g = (np.arange(n) + 0.5) / n
+    xi, eta = np.meshgrid(g, g, indexing="ij"); xi = xi.ravel(); eta = eta.ravel()
+    N = np.stack([(1 - xi) * (1 - eta), xi * (1 - eta), xi * eta, (1 - xi) * eta], axis=1)      # (n*n, 4)
+    fr = np.zeros(len(corners))
+    quad = np.array([len(c) == 4 for c in corners])
+    if quad.any():
+        X = np.array([c for c, q in zip(corners, quad) if q])                                   # (F, 4, 3)
+        pts = np.einsum("pn,fnk->fpk", N, X)
+        # weight of a point = its share of the face area (Jacobian of the bilinear map)
+        dxi = np.stack([-(1 - eta), (1 - eta), eta, -eta], axis=1); det = np.stack([-(1 - xi), -xi, xi, (1 - xi)], axis=1)
+        J = np.linalg.norm(np.cross(np.einsum("pn,fnk->fpk", dxi, X), np.einsum("pn,fnk->fpk", det, X)), axis=2)
+        ins = inside(pts.reshape(-1, 3)).reshape(J.shape)
+        fr[quad] = (J * ins).sum(1) / np.maximum(J.sum(1), 1e-300)
+    if (~quad).any():
+        c = np.array([c.mean(0) for c, q in zip(corners, quad) if not q])
+        fr[~quad] = inside(c).astype(float)
+    return fr
+
+
+def _perm_lp_write(obj, face_idx, q, replace):
+    """OBJECT MODE: surface load (global, N/m2) of the faces face_idx = q (n,3); replace: every other face is cleared."""
+    me = obj.data
+    attr = me.attributes.get(PERM_SURFLOAD_ATTR)
+    if attr is None or attr.domain != 'FACE' or attr.data_type != 'FLOAT_VECTOR':
+        if attr is not None:
+            me.attributes.remove(attr)
+        attr = me.attributes.new(PERM_SURFLOAD_ATTR, 'FLOAT_VECTOR', 'FACE')
+    v = np.zeros(3 * len(me.polygons))
+    if not replace:
+        attr.data.foreach_get('vector', v)
+    v = v.reshape(-1, 3)
+    if replace:
+        v[:] = 0.0
+        v[face_idx] = q
+    else:
+        v[face_idx] += q
+    me.attributes[PERM_SURFLOAD_ATTR].data.foreach_set('vector', v.ravel())
+    me.update()
+    _perm_store_surface_load_info(obj)
+
+
+def _perm_lp_enter(op, context):
+    """The model in Object Mode with its selection up to date. Returns (obj, was_edit) or (None, False)."""
+    obj = context.active_object
+    if obj is None or obj.type != 'MESH':
+        op.report({'ERROR'}, "select the model"); return None, False
+    if _perm_reject_copy(op, obj):
+        return None, False
+    was_edit = obj.mode == 'EDIT'
+    if was_edit:
+        bpy.ops.object.mode_set(mode='OBJECT')
+    return obj, was_edit
+
+
+def perm_walk_surface(obj, scn, clear_width=0.0, min_up=0.85):
+    """Faces of the walking surface: near-horizontal faces with nothing above them (faces of materials of 100 GPa or
+    more, i.e. steel, are neither taken nor counted as cover); clear_width > 0 keeps the strip of that width about the
+    centreline of these faces. Returns the face indices."""
+    idx, corners, cen, area, nrm = _perm_lp_faces(obj, only_selected=False)
+    if not len(idx):
+        return idx
+    ok = np.abs(nrm[:, 2]) > min_up
+    me = obj.data
+    steel = np.zeros(len(idx), bool)
+    a = me.attributes.get(PERM_FACE_ATTR['material'])
+    if a is not None and a.domain == 'FACE':
+        tag = np.zeros(len(me.polygons), np.int32); a.data.foreach_get('value', tag)
+        E_of = {m.name: float(m.youngs_modulus) for m in scn.perm_materials}
+        stiff = [i for nm, i in _face_tag_table(obj, 'material').items() if E_of.get(nm, 0.0) >= 1.0e11]
+        if stiff:
+            steel = np.isin(tag[idx], stiff)
+    ok &= ~steel
+    if not ok.any():
+        return idx[:0]
+    # a face is on top when a vertical ray from its centre meets no other face above it (steel faces, e.g. rails, do not count)
+    from mathutils.bvhtree import BVHTree
+    M = np.array(obj.matrix_world); nv = len(me.vertices); co = np.empty(nv * 3); me.vertices.foreach_get("co", co)
+    Wv = co.reshape(nv, 3) @ M[:3, :3].T + M[:3, 3]
+    own = np.cumsum(~steel) - 1                             # face -> its number in the tree (steel faces are not in it)
+    polys = [tuple(p.vertices) for k, p in enumerate(me.polygons) if not steel[k]]
+    tree = BVHTree.FromPolygons([tuple(v) for v in Wv.tolist()], polys, all_triangles=False)
+    up = Vector((0.0, 0.0, 1.0)); eps = 1.0e-3 * max(float(np.sqrt(np.median(area[ok]))), 1e-6)
+    keep = np.zeros(len(idx), bool)
+    for k in np.where(ok)[0]:
+        # start a little below the face (the centre of a warped quad is not on its two triangles) and pass through the face itself
+        o_ = Vector(cen[k].tolist()) - up * (0.5 * float(np.sqrt(area[k])))
+        covered = False
+        for _ in range(4):
+            loc, _n, hi, _d = tree.ray_cast(o_, up)
+            if loc is None:
+                break
+            if hi != own[k]:
+                covered = True; break
+            o_ = loc + up * eps
+        keep[k] = not covered
+    if not keep.any():
+        return idx[:0]
+    if clear_width > 0.0:
+        ax, ac = _perm_lp_axes(cen[keep], area[keep])
+        y = cen @ ac; y0 = 0.5 * (y[keep].min() + y[keep].max())
+        keep &= np.abs(y - y0) <= 0.5 * clear_width
+    return idx[keep]
+
+
+class PERM_OT_WalkSelect(bpy.types.Operator):
+    """Select the walking surface: the near-horizontal faces with nothing above them (steel faces are left out and do
+    not count as cover), within the clear width about the centreline. Check the selection and correct it by hand"""
+    bl_idname = "perm.walk_select"
+    bl_label = "Select walking surface"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj, was_edit = _perm_lp_enter(self, context)
+        if obj is None:
+            return {'CANCELLED'}
+        scn = context.scene
+        sel = perm_walk_surface(obj, scn, clear_width=float(scn.perm_lp_clear))
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_mode(type='FACE')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(obj.data); bm.faces.ensure_lookup_table()
+        for p in sel:
+            bm.faces[int(p)].select_set(True)
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(obj.data)
+        if not len(sel):
+            self.report({'ERROR'}, "no near-horizontal top faces found"); return {'CANCELLED'}
+        idx, corners, cen, area, nrm = _perm_lp_faces_edit(obj)
+        ax, ac = _perm_lp_axes(cen, area)
+        s = cen @ ax; y = cen @ ac
+        self.report({'INFO'}, f"walking surface: {len(sel)} faces, {area.sum():.2f} m2, about {s.max()-s.min()+np.sqrt(np.median(area)):.2f} m long "
+                              f"and {y.max()-y.min()+np.sqrt(np.median(area)):.2f} m wide")
+        return {'FINISHED'}
+
+
+def _perm_lp_faces_edit(obj):
+    """As _perm_lp_faces for the selected faces, from Edit Mode (leaves Edit Mode on)."""
+    bpy.ops.object.mode_set(mode='OBJECT')
+    r = _perm_lp_faces(obj, only_selected=True)
+    bpy.ops.object.mode_set(mode='EDIT')
+    return r
+
+
+class PERM_OT_LoadPedestrian(bpy.types.Operator):
+    """Put the pedestrian load on the selected faces (the walking surface) as a surface load, vertical, per unit of
+    face area: on all of it, on one half of the width, or on one half of the length"""
+    bl_idname = "perm.load_pedestrian"
+    bl_label = "Apply pedestrian load"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj, was_edit = _perm_lp_enter(self, context)
+        if obj is None:
+            return {'CANCELLED'}
+        scn = context.scene
+        try:
+            idx, corners, cen, area, nrm = _perm_lp_faces(obj, only_selected=True)
+            if not len(idx):
+                raise RuntimeError("no faces selected: select the walking surface first (Edit Mode, or 'Select walking surface')")
+            q = float(scn.perm_lp_psf) * PERM_PSF
+            ax, ac = _perm_lp_axes(cen, area)
+            allc = np.concatenate(corners)
+            s_all = allc @ ax; y_all = allc @ ac
+            s0 = 0.5 * (s_all.min() + s_all.max()); y0 = 0.5 * (y_all.min() + y_all.max())
+            pat = scn.perm_lp_pattern
+            inside = {'FULL': lambda p: np.ones(len(p), bool),
+                      'WIDTH_A': lambda p: p @ ac >= y0, 'WIDTH_B': lambda p: p @ ac < y0,
+                      'SPAN_A': lambda p: p @ ax < s0, 'SPAN_B': lambda p: p @ ax >= s0}[pat]
+            fr = _perm_lp_fraction(corners, inside)
+            on = fr > 0.0
+            if not on.any():
+                raise RuntimeError("the pattern covers none of the selected faces")
+            Q = np.zeros((int(on.sum()), 3)); Q[:, 2] = -q * fr[on]
+            _perm_lp_write(obj, idx[on], Q, replace=bool(scn.perm_lp_replace))
+            tot = float((q * fr * area).sum())
+            name = {'FULL': "whole surface", 'WIDTH_A': "half width (+ across)", 'WIDTH_B': "half width (- across)",
+                    'SPAN_A': "half length (first)", 'SPAN_B': "half length (second)"}[pat]
+            msg = (f"pedestrian load {scn.perm_lp_psf:g} psf = {q/1e3:.3f} kPa on the {name}: {int(on.sum())} faces, "
+                   f"{float((fr * area).sum()):.2f} m2, {tot/1e3:.2f} kN down")
+            obj["perm_load_preset"] = msg
+        except Exception as e:
+            if was_edit:
+                bpy.ops.object.mode_set(mode='EDIT')
+            self.report({'ERROR'}, str(e)); return {'CANCELLED'}
+        if was_edit:
+            bpy.ops.object.mode_set(mode='EDIT')
+        print("[PERM Load preset] " + msg)
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+def perm_truck_wheels(scn, s_mid, y_mid):
+    """Wheel list [(s, y, load N, tire length, tire width)] of the two-axle truck of the panel; s along the span."""
+    W = float(scn.perm_lp_truck_w) * 1e3; fs = float(scn.perm_lp_truck_front)
+    sp_ = float(scn.perm_lp_truck_axle); g = float(scn.perm_lp_truck_gauge)
+    tl = float(scn.perm_lp_tire_l); tw = float(scn.perm_lp_tire_w)
+    d = -1.0 if scn.perm_lp_truck_flip else 1.0
+    if scn.perm_lp_truck_auto:
+        # largest moment of a simple span under two loads: the middle of the span lies halfway between the heavier
+        # axle and the resultant (the resultant is fs x spacing from the rear axle)
+        heavy_is_rear = fs <= 0.5
+        off = 0.5 * (fs * sp_) if heavy_is_rear else 0.5 * ((1.0 - fs) * sp_)
+        s_r = s_mid - d * off if heavy_is_rear else s_mid - d * (sp_ - off)
+    else:
+        s_r = s_mid + float(scn.perm_lp_truck_pos)
+    s_f = s_r + d * sp_
+    yc = y_mid + float(scn.perm_lp_truck_side)
+    return [(s_r, yc - g / 2, 0.5 * (1 - fs) * W, tl, tw), (s_r, yc + g / 2, 0.5 * (1 - fs) * W, tl, tw),
+            (s_f, yc - g / 2, 0.5 * fs * W, tl, tw), (s_f, yc + g / 2, 0.5 * fs * W, tl, tw)], s_r, s_f
+
+
+class PERM_OT_LoadTruck(bpy.types.Operator):
+    """Put a two-axle truck on the selected faces (the walking surface): four tire patches as surface loads, each
+    scaled to its exact wheel load. A patch that reaches beyond the selected faces is cut there and keeps its load"""
+    bl_idname = "perm.load_truck"
+    bl_label = "Apply truck"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        obj, was_edit = _perm_lp_enter(self, context)
+        if obj is None:
+            return {'CANCELLED'}
+        scn = context.scene
+        try:
+            idx, corners, cen, area, nrm = _perm_lp_faces(obj, only_selected=True)
+            if not len(idx):
+                raise RuntimeError("no faces selected: select the walking surface first (Edit Mode, or 'Select walking surface')")
+            ax, ac = _perm_lp_axes(cen, area)
+            allc = np.concatenate(corners)
+            s_all = allc @ ax; y_all = allc @ ac
+            s_mid = 0.5 * (s_all.min() + s_all.max()); y_mid = 0.5 * (y_all.min() + y_all.max())
+            wheels, s_r, s_f = perm_truck_wheels(scn, s_mid, y_mid)
+            Q = np.zeros((len(idx), 3))
+            for (sw, yw, Pw, tl, tw) in wheels:
+                near = (np.abs(cen @ ax - sw) < tl) & (np.abs(cen @ ac - yw) < tw)
+                if not near.any():
+                    raise RuntimeError(f"a wheel at {sw - s_all.min():.2f} m along, {yw - y_mid:+.2f} m across is off the selected faces")
+                sub = [corners[k] for k in np.where(near)[0]]
+                fr = _perm_lp_fraction(sub, lambda p, sw=sw, yw=yw, tl=tl, tw=tw: (np.abs(p @ ax - sw) <= tl / 2) & (np.abs(p @ ac - yw) <= tw / 2), n=8)
+                A = float((fr * area[near]).sum())
+                if A <= 0.0:
+                    raise RuntimeError(f"a wheel at {sw - s_all.min():.2f} m along, {yw - y_mid:+.2f} m across is off the selected faces")
+                Q[np.where(near)[0], 2] -= Pw / A * fr
+            on = Q[:, 2] != 0.0
+            _perm_lp_write(obj, idx[on], Q[on], replace=bool(scn.perm_lp_replace))
+            tot = float(-(Q[:, 2] * area).sum())
+            W = float(scn.perm_lp_truck_w)
+            msg = (f"truck {W:g} kN ({W*1e3/PERM_KIP:.2f} kips): rear axle {W*(1-scn.perm_lp_truck_front):.2f} kN at "
+                   f"{s_r - s_all.min():.3f} m, front axle {W*scn.perm_lp_truck_front:.2f} kN at {s_f - s_all.min():.3f} m from the "
+                   f"start of the selected surface (its middle is at {s_mid - s_all.min():.3f} m); {int(on.sum())} faces, {tot/1e3:.3f} kN down")
+            obj["perm_load_preset"] = msg
+        except Exception as e:
+            if was_edit:
+                bpy.ops.object.mode_set(mode='EDIT')
+            self.report({'ERROR'}, str(e)); return {'CANCELLED'}
+        if was_edit:
+            bpy.ops.object.mode_set(mode='EDIT')
+        print("[PERM Load preset] " + msg)
+        self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+class PERM_OT_TruckH(bpy.types.Operator):
+    """Fill in an H truck: total weight in tons x 2 kips, 20 % on the front axle, axles 14 ft apart, wheels 6 ft apart,
+    tire patch 10 x 20 in. These values are assumptions; check them against your code"""
+    bl_idname = "perm.truck_h"
+    bl_label = "H truck values"
+    bl_options = {'REGISTER', 'UNDO'}
+    tons: bpy.props.FloatProperty(name="H (tons)", default=5.0, min=0.1)
+
+    def execute(self, context):
+        scn = context.scene
+        scn.perm_lp_truck_w = self.tons * 2.0 * PERM_KIP / 1e3
+        scn.perm_lp_truck_front = 0.2; scn.perm_lp_truck_axle = 14 * 0.3048; scn.perm_lp_truck_gauge = 6 * 0.3048
+        scn.perm_lp_tire_l = 10 * 0.0254; scn.perm_lp_tire_w = 20 * 0.0254
+        self.report({'INFO'}, f"H{self.tons:g}: {scn.perm_lp_truck_w:.2f} kN, axles {scn.perm_lp_truck_axle:.3f} m apart")
+        return {'FINISHED'}
+
+
+def _perm_draw_load_presets(layout, scn, obj) -> None:
+    box = layout.box()
+    box.label(text="5c. Load presets (pedestrians, truck)", icon='USER')
+    _perm_label_wrapped(box, "Written as surface loads (5b) on the selected faces. Select the walking surface first.", icon='INFO')
+    col = box.column(align=True)
+    col.prop(scn, "perm_lp_clear"); col.operator("perm.walk_select", icon='RESTRICT_SELECT_OFF')
+    box.prop(scn, "perm_lp_replace")
+    col = box.column(align=True)
+    col.label(text="Pedestrian load:")
+    col.prop(scn, "perm_lp_psf"); col.label(text=f"= {scn.perm_lp_psf * PERM_PSF / 1e3:.3f} kPa")
+    col.prop(scn, "perm_lp_pattern", text="")
+    col.operator("perm.load_pedestrian", icon='CHECKMARK')
+    col = box.column(align=True)
+    col.label(text="Two-axle truck:")
+    col.operator("perm.truck_h", text="Fill in H5").tons = 5.0
+    col.prop(scn, "perm_lp_truck_w"); col.prop(scn, "perm_lp_truck_front"); col.prop(scn, "perm_lp_truck_axle")
+    col.prop(scn, "perm_lp_truck_gauge"); col.prop(scn, "perm_lp_tire_l"); col.prop(scn, "perm_lp_tire_w")
+    col.prop(scn, "perm_lp_truck_auto")
+    if not scn.perm_lp_truck_auto:
+        col.prop(scn, "perm_lp_truck_pos")
+    col.prop(scn, "perm_lp_truck_side"); col.prop(scn, "perm_lp_truck_flip")
+    col.operator("perm.load_truck", icon='CHECKMARK')
+    msg = obj.get("perm_load_preset") if obj is not None else None
+    if msg:
+        _perm_label_wrapped(box, "Last: " + str(msg), icon='CHECKMARK')
+
+
+def _perm_register_load_presets() -> None:
+    S = bpy.types.Scene
+    S.perm_lp_clear = bpy.props.FloatProperty(name="Clear width (m)", default=0.0, min=0.0, soft_max=10.0,
+                                              description="Width of the walking surface about the centreline; 0 = the whole top surface")
+    S.perm_lp_replace = bpy.props.BoolProperty(name="Replace the surface loads", default=True,
+                                               description="On: every surface load of the model is removed first, so the preset is "
+                                                           "the only surface load. Off: the preset is added to what is there")
+    S.perm_lp_psf = bpy.props.FloatProperty(name="Pressure (psf)", default=90.0, min=0.0, soft_max=200.0,
+                                            description="Pedestrian load in pounds per square foot (1 psf = 47.88 Pa)")
+    S.perm_lp_pattern = bpy.props.EnumProperty(name="Pattern", default='FULL', items=[
+        ('FULL', "Whole surface", "All selected faces"),
+        ('WIDTH_A', "Half width (+ across)", "The half of the width on the + side of the across axis"),
+        ('WIDTH_B', "Half width (- across)", "The other half of the width"),
+        ('SPAN_A', "Half length (first)", "The first half of the length"),
+        ('SPAN_B', "Half length (second)", "The second half of the length")])
+    S.perm_lp_truck_w = bpy.props.FloatProperty(name="Truck weight (kN)", default=10 * PERM_KIP / 1e3, min=0.0)
+    S.perm_lp_truck_front = bpy.props.FloatProperty(name="Share on the front axle", default=0.2, min=0.0, max=1.0)
+    S.perm_lp_truck_axle = bpy.props.FloatProperty(name="Axle spacing (m)", default=14 * 0.3048, min=0.0)
+    S.perm_lp_truck_gauge = bpy.props.FloatProperty(name="Wheel spacing (m)", default=6 * 0.3048, min=0.0)
+    S.perm_lp_tire_l = bpy.props.FloatProperty(name="Tire patch along (m)", default=10 * 0.0254, min=0.001)
+    S.perm_lp_tire_w = bpy.props.FloatProperty(name="Tire patch across (m)", default=20 * 0.0254, min=0.001)
+    S.perm_lp_truck_auto = bpy.props.BoolProperty(name="Position for the largest moment", default=True,
+                                                  description="The middle of the surface lies halfway between the heavier axle and the "
+                                                              "resultant of the truck (largest bending moment of a simple span)")
+    S.perm_lp_truck_pos = bpy.props.FloatProperty(name="Rear axle from the middle (m)", default=0.0,
+                                                  description="Position of the rear axle along the span, from the middle of the selected surface")
+    S.perm_lp_truck_side = bpy.props.FloatProperty(name="Offset across (m)", default=0.0,
+                                                   description="Truck centreline from the middle of the width")
+    S.perm_lp_truck_flip = bpy.props.BoolProperty(name="Turn the truck round", default=False,
+                                                  description="Front axle towards the start of the span axis instead of its end")
+
+
+def _perm_unregister_load_presets() -> None:
+    for k in ("perm_lp_clear", "perm_lp_replace", "perm_lp_psf", "perm_lp_pattern", "perm_lp_truck_w", "perm_lp_truck_front",
+              "perm_lp_truck_axle", "perm_lp_truck_gauge", "perm_lp_tire_l", "perm_lp_tire_w", "perm_lp_truck_auto",
+              "perm_lp_truck_pos", "perm_lp_truck_side", "perm_lp_truck_flip"):
+        if hasattr(bpy.types.Scene, k):
+            try:
+                delattr(bpy.types.Scene, k)
+            except Exception:
+                pass
+
+
 classes = (
     # Stage 1: mesh conversion
     PERM_OT_ConvertMesh, PERM_PT_MainPanel,
@@ -14173,8 +16842,17 @@ classes = (
     PERM_OT_BridgePreset, PERM_OT_ResetDetails, PERM_OT_InstallSciPy,
     # Surface loads
     PERM_OT_SetSurfaceLoad, PERM_OT_ClearSurfaceLoad, PERM_OT_SelectSurfaceLoadFaces,
-    # Panel last
-    PERM_PT_SolverPanel,
+    # Reinforcement layout
+    PERM_OT_ReinforcementRules,
+    # v38: modal analysis
+    PERM_OT_Modal, PERM_OT_ModalShow,
+    # v40: modal panel, mode animation, frequency response
+    PERM_ModeItem, PERM_UL_Modes, PERM_OT_ModePlay, PERM_OT_ModeStep, PERM_OT_ModeStop, PERM_OT_ModeReload,
+    PERM_OT_FRFPoint, PERM_OT_FRF, PERM_OT_ModalFolder,
+    # v38: load presets
+    PERM_OT_WalkSelect, PERM_OT_LoadPedestrian, PERM_OT_LoadTruck, PERM_OT_TruckH,
+    # Panels last
+    PERM_PT_SolverPanel, PERM_PT_ModalPanel,
 )
 
 def register():
@@ -14353,6 +17031,9 @@ def register():
         name="Expanded Groups", default="",
         description="Internal: tracks which group rows have their node list expanded")
     _perm_register_detail_options()
+    _perm_register_modal()                          # v38
+    _perm_register_modal_panel()                    # v40
+    _perm_register_load_presets()                   # v38
     print(f"[PERM] {PERM_VERSION} registered (panel: View3D > Sidebar > PERM)")
 
 def unregister():
@@ -14403,6 +17084,9 @@ def unregister():
         if hasattr(bpy.types.Object, attr):
             delattr(bpy.types.Object, attr)
     _perm_unregister_detail_options()
+    _perm_unregister_modal_panel()                  # v40
+    _perm_unregister_modal()                        # v38
+    _perm_unregister_load_presets()                 # v38
     for cls in reversed(classes): bpy.utils.unregister_class(cls)
 
 if __name__ == "__main__":

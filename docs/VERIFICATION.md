@@ -1,67 +1,56 @@
 # Verification
 
-PERM v32 (`perm.py`, SHA-256 `b48f42c48fec7bfc…`). The runs below were made with the file before its last edit (SHA-256 `57eba7c49afd0e02…`), which differs only in one comment and one docstring; the Python code is identical. All runs were made on one machine: Ubuntu 24.04.5 LTS, x86_64, without a graphics card (software OpenGL under Xvfb for the interface test), memory limit 5.8 GB. **Windows and macOS were not tested.**
+PERM v41 (`perm.py`, SHA-256 `c1615dc678ba3751…`), December 2026. The numbers on this page come from the scripts in `tests/`,
+except the speed table and the large model. How to run them: [tests/README.md](../tests/README.md).
 
-## Blender versions
+These checks show that PERM solves its equations correctly and agrees with known solutions. They do not show that a model of
+your structure is right: that depends on the mesh, materials, supports and loads you give it.
 
-| Blender | Python | NumPy (Blender's) | SciPy (installed by the button) |
-|---|---|---|---|
-| 4.2.23 LTS | 3.11.7 | 1.24.3 | 1.15.3 |
-| 4.5.15 LTS | 3.11.15 | 1.26.4 | 1.17.1 |
-| 5.3.0 | 3.13.13 | 2.3.4 | 1.18.1 |
+## Where it was tested
+
+| Blender | System | Python | NumPy (Blender's) | SciPy | PyPardiso |
+|---|---|---|---|---|---|
+| 4.2.23 LTS | Linux (Ubuntu 24.04), no graphics card | 3.11 | 1.24.3 | 1.15.3 | – |
+| 4.5.15 LTS | same | 3.11 | 1.26.4 | 1.17.1 | – |
+| 5.1.2 | same | 3.13 | 2.3.4 | 1.18.1 | without, and with 0.4.7 (oneMKL 2026.3) |
+| 5.1.2 | Windows | 3.13 | 2.3.4 | 1.18.1 | 0.4.7 (oneMKL 2026.2.1) |
+
+macOS was not tested.
 
 ## Summary
 
-| Test | 4.2.23 LTS | 4.5.15 LTS | 5.3.0 |
-|---|---|---|---|
-| `test_commands.py` | 65 of 65 commands ok, 29 of 29 analyses ok, 0 deviations | 65 of 65 commands ok, 29 of 29 analyses ok, 0 deviations | 65 of 65 commands ok, 29 of 29 analyses ok, 0 deviations |
-| `test_benchmarks.py` | 27 of 27 checks pass | 27 of 27 checks pass | 27 of 27 checks pass |
-| `test_ui.py` | PASS; 0 tracebacks | PASS; 0 tracebacks | PASS; 0 tracebacks |
-| Install SciPy button, then solve | installed SciPy 1.15.3, solved | installed SciPy 1.17.1, solved | installed SciPy 1.18.1, solved |
+The numbers are passed checks.
+
+| Test | 4.2.23 LTS, Linux | 4.5.15 LTS, Linux | 5.1.2, Linux | 5.1.2, Linux, PyPardiso | 5.1.2, Windows, PyPardiso |
+|---|---|---|---|---|---|
+| `test_commands.py`, every command | 79 of 79 commands | 79 of 79 commands | 79 of 79 commands | 79 of 79 commands | 79 of 79 commands |
+| `test_benchmarks.py`, static benchmarks | 33 of 33 | 33 of 33 | 33 of 33 | 33 of 33 | 33 of 33 |
+| `test_solver.py`, solver | 10 of 10 | 10 of 10 | 10 of 10 | 25 of 25 | 25 of 25 |
+| `test_modal.py`, modal analysis | 41 of 41 | 41 of 41 | 41 of 41 | 41 of 41 | 41 of 41 |
+| `test_modal_panel.py`, panel PERM Modal Analysis | 48 of 48 | 48 of 48 | 48 of 48 | 48 of 48 | 48 of 48 |
+| `test_loads.py`, load presets | 52 of 52 | 52 of 52 | 52 of 52 | 52 of 52 | 52 of 52 |
+| `test_layout.py`, reinforcement layout | 25 of 25 | 25 of 25 | 25 of 25 | 25 of 25 | 25 of 25 |
+| `test_ui.py`, interface | pass | pass | pass | not run | not run |
+
+The interface test needs a virtual screen and was run on Linux only.
+
+**Between versions.** The 27 benchmarks that v32, the last public version, already had give exactly the same
+values in v41 (SciPy, Blender 5.1.2). Between the Blender versions and the two solver libraries the benchmark
+values differ by less than 1e-10 relative.
 
 ## Every command
 
-`test_commands.py` calls all 65 operators of the add-on, 259 calls in total, and runs 29 analyses. A command passes when it finishes, or cancels with a message where that is the right answer (nothing selected, no supports, no mesh), without a Python error. Besides that the script compares what was stored and computed with what was set: sums of loads and reactions, the surface-load resultant, the per-node forces, the exported JSON, the face tags after *Clear ALL*, the files of the mesh export.
+`test_commands.py` calls all 79 operators of the add-on on generic meshes: plates, a curved shell, two joined parts, bars on
+edges, a mesh with an n-gon, and the meshes of Blender's *Add* menu. A command passes when it finishes, or cancels with a
+message where that is the right answer (nothing selected, no supports, no mesh), without a Python error. The script also
+compares what was stored and computed with what was set: sums of loads and reactions, per-node forces, the exported JSON,
+the face tags after *Clear ALL*, the files of the mesh export.
 
-| Analysis | Nodes | Largest displacement (m) |
-|---|---|---|
-| A plate, point + line + surface load + self-weight, all result maps | 153 | 0.001254 |
-| A plate, self-weight with g = (2, -1, -9.81) | 153 | 0.0009643 |
-| B plate with offset faces | 153 | 0.0009635 |
-| C plate with full-shell and plate-only faces | 153 | 0.0009643 |
-| C vertical wall, membrane-only faces, in-plane load | 45 | 3.284e-05 |
-| D plate + truss bars on one edge + beams on the other | 153 | 0.0009844 |
-| E triangle mesh as QUAD4 | 121 | 2.413e-05 |
-| E triangle mesh as TRI3 | 121 | 2.304e-05 |
-| F mixed mesh with one n-gon, quadrilateral topology (the n-gon gives no element; solver warns) | 13 | 0.001598 |
-| F same mesh, triangular topology | 13 | 0.0009934 |
-| G barrel roof under self-weight | 289 | 0.3434 |
-| H two plates, FIXED joint | 85 | 0.004219 |
-| H two plates, joint added by hand | 85 | 0.004219 |
-| I monkey as QUAD4 (500 faces) | 505 | 0.0002472 |
-| I monkey as TRI3 (500 faces) | 505 | 0.0001907 |
-| I uv_sphere as QUAD4 (288 faces) | 266 | 5.997e-06 |
-| I uv_sphere as TRI3 (288 faces) | 266 | 5.776e-06 |
-| I ico_sphere as QUAD4 (320 faces) | 162 | 5.314e-06 |
-| I ico_sphere as TRI3 (320 faces) | 162 | 4.965e-06 |
-| I torus as QUAD4 (384 faces) | 384 | 6.333e-06 |
-| I torus as TRI3 (384 faces) | 384 | 5.656e-06 |
-| I cone as QUAD4 (25 faces) | 25 | 1.495e-06 |
-| I cone as TRI3 (25 faces) | 25 | 1.495e-06 |
-| I cube_scaled as QUAD4 (216 faces) | 218 | 0.0012 |
-| I cube_scaled as TRI3 (216 faces) | 218 | 0.0008012 |
-| K supports only (default material and thickness) | 9 | 1.4e-05 |
-| L girder, details off | 441 | 0.001356 |
-| L girder, bridge preset | 441 | 0.001242 |
-| N example slab (surface load 5 kN/m2, 20 kN point load, self-weight, steel beam) | 425 | 0.001035 |
+## Static benchmarks
 
-The meshes from Blender's *Add* menu (monkey, spheres, torus, cone, box) are there to show that arbitrary meshes are accepted and solved in both topologies; their values have no reference solution. A uniform pressure on the closed sphere, torus and scaled box gives a resultant below 1e-3 N, which checks the face normals under rotation and non-uniform scale.
-
-## Benchmarks
-
-Set up with the panel's commands (`test_benchmarks.py`). "Reference" is a closed-form value computed in the script, or the published value named in the row. The tolerance is the discretisation error accepted for that mesh. Values are from Blender 4.5.15 LTS; the other two versions give the same numbers (largest relative difference between versions 6.2e-12).
-
-Displacements are in m, forces in N, stresses in Pa.
+Set up with the panel's commands (`test_benchmarks.py`). "Reference" is a closed-form value computed in the script, or the
+published value named in the row. The tolerance is the discretisation error accepted for that mesh. Displacements are in m,
+forces in N, stresses in Pa.
 
 | Case | PERM | Reference | Difference | Tolerance |
 |---|---|---|---|---|
@@ -92,15 +81,75 @@ Displacements are in m, forces in N, stresses in Pa.
 | 7a beam on 12 edges (no faces), axial extension = P L / E A | 0.000125 | 0.000125 | 0.000 % | 0.0001 % |
 | 7b same beam, tip deflection = P L^3 / 3 E I + P L / (k G A), k = 5/6 | 0.200016 | 0.200016 | 0.000 % | 0.1 % |
 | 7c truss on 12 edges, extension = P L / E A (A from the section) | 0.000125 | 0.000125 | 0.000 % | 0.0001 % |
+| 8a truss on an axial spring (ELASTIC root): extension = P / k + P L / E A | 0.002625 | 0.002625 | 0.000 % | 0.0001 % |
+| 8b reaction of the spring = -P | -5000 | -5000 | 0.000 % | 0.0001 % |
+| 8c two roots on springs tied by a link: root movement = P / (k + 2 k_link) | 0.000625 | 0.000625 | 0.000 % | 0.0001 % |
+| 8d ... the other root moves the other way | -0.000625 | -0.000625 | 0.000 % | 0.0001 % |
+| 8e plate on four corner springs: corner settlement = P / (4 kz) | -0.0002 | -0.0002 | 0.000 % | 0.0001 % |
+| 8f sum of the spring reactions = -P | 4000 | 4000 | 0.000 % | 0.0001 % |
 
 Reference values: the simply supported plate is the Navier double sine series (Kirchhoff plate theory), summed in the script; it reproduces the coefficients 0.00406 (uniform load) and 0.01160 (central load) of Timoshenko and Woinowsky-Krieger, *Theory of Plates and Shells*. The clamped plate uses their coefficient 0.00126. 0.3024 (Scordelis-Lo roof) and 0.0940 (hemisphere with an 18° hole) are the values commonly used for these two problems of the shell test set of MacNeal and Harder (1985). PERM's shell is a Reissner-Mindlin element, so on a simply supported edge it is slightly more flexible than the Kirchhoff reference as the mesh is refined (3a against 3f).
 
+## Solver
+
+`test_solver.py`:
+
+- **PyPardiso against SciPy** on a curved shell under self-weight: displacements, reactions, stresses and moments agree to
+  better than 1e-8 of their largest values.
+- **Fallback**: with PyPardiso or its Intel library missing, SciPy solves the model, with the same result.
+- **The check of the solution**, on chains of springs with stiff links and a known exact solution: with links 1e9 times
+  stiffer than the rest the residual stays above 1e-6 and the solution is accepted by the size of the correction (about 2e-5);
+  its true error is about 1e-5 or smaller. With links 1e12 times stiffer the digits are lost and the solution is not accepted.
+- **Models that are not held** (a plate pinned along one edge, a loose second part): PERM says that the results must not be
+  used.
+
+**Speed and memory.** One curved shell model under self-weight, solve only, one run each, on a computer with 2 cores and 8 GB:
+
+| Degrees of freedom | | SciPy | PyPardiso |
+|---|---|---|---|
+| 110 166 | time | 5.1 s | 6.1 s |
+| | peak memory | 1.2 GB | 0.5 GB |
+| 400 266 | time | 94 s | 8.8 s |
+| | peak memory | 3.9 GB | 1.8 GB |
+
+**A large model.** A scanned girder bridge with railing (161 802 shells, 967 302 degrees of freedom, pads, base plates and tied
+layers) under a uniform deck load, on a Windows PC with 32 GB of memory:
+
+- PyPardiso: the solve took 19 s, the whole analysis about 6 minutes, and Blender used up to 6.8 GB.
+- The residual was 3e-4 and the last correction 1e-5 of the largest displacement. A second solution with another factorisation
+  differed by less than 5e-6 of the largest value (translations and rotations).
+- SciPy alone: Blender had reached 8 GB and was still growing when the run was stopped, because the PC had no more free memory.
+
+## Modal analysis and frequency response
+
+- Simply supported strip of shells against the closed-form Timoshenko beam: bending modes 1 to 3 within 0.04 % (6.2694 against
+  6.2692 Hz, 24.916 against 24.912 Hz, 55.471 against 55.452 Hz). Effective mass of mode 1: 80.9 % against 8/π² = 81.1 %.
+- The mode shapes satisfy φᵀMφ = 1 and Kφ = ω²Mφ; the frequencies equal a dense solution of the same matrices.
+- Frequency response from the modes against a direct solution of the damped equations, with all finite modes: difference below
+  1e-7 of the largest value. Hammer and response exchanged give the same curve. The peak at midspan equals 1/(2ζM₁) within
+  0.2 %, and its half-power width equals 2ζf within 0.2 %.
+- A played mode moves the vertices by amplitude × sin(2πt/T) × mode shape, within 1e-6 m.
+
+## Reinforcement layout
+
+`test_layout.py`:
+
+- Rules without steel give the displacements of PERM's plain element, on an irregular mesh with offsets, within 1e-11.
+- A cantilever strip with bars at two heights: tip deflection within 0.02 % of the transformed section, and the movement of the
+  mid-surface along the span that comes from the unsymmetric steel, within 0.001 %.
+- A wall with three lines of strands, bent in its plane: tip deflection within 0.01 % of the transformed section; the steel volume is exact.
+- Bars near both faces raise the bending frequency by the square root of the stiffness ratio, within 0.01 %.
+- A missing or broken text block: the model is solved without the layout, and the report says so.
+
+## Load presets
+
+Totals, axle and wheel loads to 1e-6; midspan deflection of a strip against beam theory within 0.1 %.
+
 ## Not covered
 
-- Windows and macOS; Blender older than 4.2.
+- macOS; Blender older than 4.2; the interface test on Windows.
 - *Open Results Folder*: the command ran, but the test machine has no file manager, so no folder window opened.
 - The SciPy installer where pip is blocked or needs a proxy.
-- A real display: the interface test draws with software OpenGL and calls the operators with `INVOKE_DEFAULT`; no mouse click on a button is simulated.
-- Nonlinear, dynamic and buckling behaviour (not in the add-on).
-- An independent check of surface loads and custom restraints beyond the benchmarks above.
-
+- A real display: the interface test draws with software OpenGL and calls the operators with `INVOKE_DEFAULT`; no mouse click on a
+  button is simulated.
+- Nonlinear materials, large displacements, buckling and time-history analysis (not in the add-on).

@@ -1,5 +1,40 @@
 # Changelog
 
+Versions 33 to 40 were working versions and were not published. **A linear static model made with v32 gives the same results
+in v41** (same elements, same assembly); new are the library that solves the equations and the check of the solution.
+
+## v41 (December 2026)
+
+### New
+
+- **Panel *PERM Modal Analysis***, below *PERM Solver*: natural frequencies, effective modal mass and mode shapes of the model
+  as RUN ANALYSIS builds it (lumped mass); the chosen mode moves on the model with its displacement as color; frequency
+  response curves (accelerance, mobility or receptance) for a hammer point and up to eight response points, with typed-in
+  damping. Results go to CSV, NPZ, SVG, PNG and text reports.
+- **5c. Load presets**: selection of the walking surface, pedestrian load patterns, a two-axle truck on tire patches.
+- **8b. Reinforcement layout**: concrete shells get layered sections with bars and strands placed by rules in a text block, in
+  place of the smeared rebar ratio of their Cross-Section. Linear elastic; used by RUN ANALYSIS and the modal analysis. The
+  report says in how many shells the layout was used, or why it was not.
+- **ELASTIC restraint**: springs to the ground along global X, Y and Z (N/m per vertex, or per bearing pad when bearing pads
+  are on), rotations free, for elastomeric bearings and flexible supports. **Link along X**: a spring between the vertices
+  (pads) of one restraint, in order across the span, for an end diaphragm. The report gives the displacement and force of each
+  spring; *Export FEA JSON* writes the stiffnesses.
+- **RUN ANALYSIS solves with PyPardiso where it is installed**, otherwise with SciPy as before. The results are the same to at
+  least 8 digits on an ordinary shell model, and to 5 digits on a model with very stiff links. SciPy takes over by itself when
+  PyPardiso is missing or cannot solve the model.
+- New tests: `test_solver.py`, `test_modal.py`, `test_modal_panel.py`, `test_loads.py`, `test_layout.py`, and benchmarks 8a to 8f for the elastic
+  restraint.
+
+### Changed
+
+- **Check of the solution.** PERM corrects the solution until the residual stops falling. It accepts the solution when the
+  residual is below 1e-6 or when a further correction no longer changes the displacements (less than 1e-4 of the largest). Models
+  with stiff links cannot reach the first limit in double precision; v32 then solved a second time with a method that needs
+  much more memory. The report has a new line, *Solution check*.
+- **Warning for models that are not held.** When the equations have no reliable solution (a missing support, a loose part), the
+  status bar and the report say that the results must not be used. Before, large meaningless numbers appeared without a clear
+  message.
+
 ## v32 — public release
 
 PERM v31 was written for one reality-captured girder bridge. v32 keeps that analysis available and makes the

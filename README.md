@@ -2,9 +2,21 @@
 PERM is a Blender add-on that runs a linear static finite element analysis directly on a surface mesh:
 a reality-captured mesh (LiDAR, photogrammetry), a CAD export, or a mesh modelled in Blender. Materials,
 thicknesses, supports, and loads are assigned to the mesh in Blender's own Edit Mode, the model is solved inside
-Blender, and displacements, stresses and reactions are drawn on the mesh and written to a text report.
+Blender, and displacements, stresses and reactions are drawn on the mesh and written to a text report. The same
+model gives natural frequencies, animated mode shapes and frequency response curves.
 
 The whole add-on is one file, [`perm.py`](perm.py).
+
+![Animation: the deck load on a scanned pedestrian bridge grows to 90 psf; the bridge bends and the maximum principal stress builds up in the girder beams](docs/images/bridge_90psf_sigma1.gif)
+
+*A scanned pedestrian bridge (LiDAR and photogrammetry) analysed with PERM. The deck load grows to 90 psf (4.3 kPa). Colors:
+maximum principal stress σ1 at the outer face of the shells, laid over the photo texture. The deflection is drawn much larger
+than real.*
+
+![Animation: the torsional mode of the same bridge](docs/images/bridge_torsional_mode.gif)
+
+*Modal analysis of the same model, updated with measured vibrations: the torsional mode, shown slower than real. Colors: size of
+the movement.*
 
 ![A fused LiDAR and photogrammetry mesh of a precast girder bridge analysed with PERM: displacement magnitude in mm under three 20 kN point loads, deformation exaggerated, with the support reactions](docs/images/bridge_fused_displacement.png)
 
@@ -20,20 +32,29 @@ The whole add-on is one file, [`perm.py`](perm.py).
 | Shell elements | QUAD4: QM6 incompatible-mode membrane + MITC4 plate bending and shear + drilling rotation (6 DOF per node). TRI3: CST membrane + MITC3 bending and shear + drilling rotation. |
 | Line elements | TRUSS_T2 (axial bar) and BEAM_B2 (3D Timoshenko beam) on mesh edges, with or without faces. |
 | Per-face options | Material, thickness (cross-section), element type (full shell, membrane only, plate only), shell offset (thickness on one side of the mesh surface), smeared reinforcement (linear transformed section). |
-| Supports | Fixed, pinned, roller along X, Y or Z, or any set of the six degrees of freedom (custom). |
-| Loads | Point forces on vertices, surface loads on faces (per area, in a global direction or along the face normal), self-weight with a free acceleration vector. |
+| Reinforcement layout (optional) | Bars and strands placed by rules (material, direction, depth, or lines at given heights above a girder soffit) in layered concrete shells; linear elastic. |
+| Supports | Fixed, pinned, roller along X, Y or Z, any set of the six degrees of freedom (custom), or springs to the ground (elastic), for example for bearing pads. |
+| Loads | Point forces on vertices, surface loads on faces (per area, in a global direction or along the face normal), self-weight with a free acceleration vector; presets for a pedestrian load and a two-axle truck. |
 | Connections | Fixed, pinned and hinged joints between separate parts of one mesh, with automatic contact detection. |
 | Results | Deformed shape, von Mises, principal and Cartesian stresses at the top and bottom fibre, bending moments, support reactions; hover inspector; text report and CSV log per analysis; JSON export of the model as analysed. |
+| Modal analysis | Natural frequencies, effective modal mass, mode shapes that move on the model in the 3D view, and frequency response (accelerance, mobility, receptance) for a hammer point and up to eight response points, with damping values you type in. |
 | Bridge details (optional) | Loading patches, bearing pads, post base plates, ties between offset layers, girder checks. Off for a new model; one button sets the values used in the paper. |
 
-The analysis is **linear elastic, static, small displacements**. There is no dynamic, buckling or nonlinear
-analysis in the add-on.
+**RUN ANALYSIS** is **linear elastic, static, small displacements**; the modal analysis uses the same linear model. Nonlinear
+materials, large displacements, buckling and time-history analysis are not covered.
+
+![Panel PERM Modal Analysis: the third mode of an example bridge, and the frequency response at two points](docs/images/modal_panel.png)
+
+*Panel PERM Modal Analysis on an example bridge: a mode shape, the hammer point H, the response points R1 and R2, and
+the accelerance at both points.*
 
 ## Requirements
 
 - Blender **4.2 LTS or newer**. Tested on the versions listed in [docs/VERIFICATION.md](docs/VERIFICATION.md).
 - **SciPy**. Blender ships NumPy but not SciPy. The PERM panel shows an **Install SciPy** button when it is
   missing (see below).
+- **PyPardiso** (recommended). PERM solves with it where it is installed: faster, and with less memory on large meshes. Without
+  it PERM uses SciPy, with the same results.
 
 ## Install
 
@@ -63,6 +84,28 @@ NumPy is pinned to the version Blender ships so that pip picks a SciPy built for
 places next to SciPy is removed again, so Blender keeps using its own. The exact command is printed in the
 system console (*Window > Toggle System Console* on Windows), in case you need to run it by hand, for example
 behind a proxy.
+
+### PyPardiso (recommended)
+
+[PyPardiso](https://github.com/haasad/PyPardiso) (BSD licence) connects Python to PARDISO, the sparse direct solver of
+Intel's oneMKL library. pip downloads oneMKL with it (about 210 MB on Windows; about 0.6 GB installed there, 0.9 GB on
+Linux). oneMKL is free to use under Intel's own licence, but not open source, and is not part of PERM. As far as we know, it
+runs on Intel and AMD processors only, not on Apple silicon; there PERM uses SciPy.
+
+Install SciPy first (above). Then, with Blender closed, run in a terminal:
+
+```
+<blender python> -m pip install --no-deps pypardiso mkl intel-openmp tbb tcmlib umf
+```
+
+`<blender python>` is Blender's own Python, for example `5.1\python\bin\python.exe` in Blender's folder on Windows, or
+`5.1/python/bin/python3.13` on Linux. `--no-deps` keeps the NumPy and SciPy that Blender already uses. If Blender lies in
+a folder you may not write to, such as *Program Files*, either open the terminal as administrator, or (Windows only) add
+`--target "<user scripts>\modules"`, the folder that **Install SciPy** uses; PERM looks there too.
+
+PERM finds the package by itself at the next start of Blender and uses it for RUN ANALYSIS and the modal analysis. The
+report names the library that solved the model: *Linear solver: PyPardiso (MKL PARDISO, ...)*. To go back to SciPy, uninstall it with
+`<blender python> -m pip uninstall pypardiso mkl`.
 
 ## Quick start
 
@@ -130,11 +173,30 @@ reproduce its earlier results.
 
 ## Verification
 
-`tests/` holds three test scripts that drive PERM through the same commands the panel calls:
+PERM is checked against simple problems with a known solution. A few of them:
+
+| Problem | PERM | Reference | Source of the reference | Difference |
+|---|---|---|---|---|
+| Cantilever strip, tip deflection | 21.338 mm | 21.341 mm | beam theory with shear | 0.02 % |
+| Simply supported plate, uniform load, center | 0.44393 mm | 0.44361 mm | Navier series | 0.07 % |
+| Simply supported plate, central point load | 0.31700 mm | 0.31670 mm | Navier series | 0.09 % |
+| Clamped plate, uniform load, center | 0.13804 mm | 0.13759 mm | Timoshenko, table value | 0.33 % |
+| Beam element, tip deflection | 200.016 mm | 200.016 mm | beam theory with shear | 0.00 % |
+| Scordelis-Lo roof, edge deflection | 0.3017  | 0.3024  | published value | 0.25 % |
+| Hemisphere with a hole, deflection under the load | 0.0928  | 0.0940  | published value | 1.25 % |
+| Simply supported strip, bending frequencies 1 to 3 | 6.269 / 24.916 / 55.471 Hz | 6.269 / 24.912 / 55.452 Hz | beam theory with shear (Timoshenko) | below 0.04 % |
+
+All of them, with their tolerances, are in [docs/VERIFICATION.md](docs/VERIFICATION.md).
+
+`tests/` holds scripts that drive PERM through the same commands the panel calls. The main ones:
 
 - `test_commands.py` runs every command on generic meshes (plates, a curved shell, two joined parts, Blender's
   monkey, spheres, a torus, a cone, a scaled and rotated box).
 - `test_benchmarks.py` compares PERM with closed-form and published reference solutions.
+- `test_solver.py` compares PyPardiso with SciPy and checks that PERM warns about models that are not held.
+- `test_modal.py` and `test_modal_panel.py` check frequencies, mode shapes and frequency response against closed-form
+  solutions.
+- `test_layout.py` checks the reinforcement layout against transformed sections.
 - `test_ui.py` installs the add-on from disk, draws the panel in each state, opens every dialog and runs the
   hover inspector.
 
@@ -145,11 +207,13 @@ Check the results of your own model against an independent calculation before re
 
 ## Limitations
 
-- Linear elastic, static, small displacements.
-- The linear solver is SciPy's sparse direct solver (SuperLU). Memory grows faster than the model: meshes of
-  about 160 000 faces (about 940 000 degrees of freedom) were solved on a Windows PC with 32 GB of memory in
-  about 10 minutes each (the solve alone), but did not fit in the 5.8 GB test machine used for
-  [docs/VERIFICATION.md](docs/VERIFICATION.md).
+- RUN ANALYSIS and the modal analysis: linear elastic, small displacements. The modal analysis uses a lumped mass and
+  does not compute damping.
+- Memory grows faster than the model. A scanned bridge of about 160 000 faces (967 302 degrees of freedom) on a Windows
+  PC with 32 GB of memory: with PyPardiso the solve alone took about 19 s and Blender used up to 6.8 GB in all; with SciPy
+  alone Blender needed more than 8 GB, and the run was stopped. See [docs/VERIFICATION.md](docs/VERIFICATION.md).
+- The model must be held by its supports. When the equations have no reliable solution, PERM says so in the status
+  bar and in the report; do not use those results.
 - Supports and custom restraints act along the global axes. Prescribed non-zero displacements are in the solver
   but not in the panel.
 - Surface loads are per unit of the face's own area (not per projected area) and are stored as vectors when
