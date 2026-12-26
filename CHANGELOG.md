@@ -27,6 +27,8 @@ in v41** (same elements, same assembly); new are the library that solves the equ
 
 ### Changed
 
+- **Bridge preset (paper settings)** ties the posts rigidly to the deck (*Plate: Rigid plate*, 0.15 m square), as in the paper.
+  It used to set a steel plate of shell elements, which can still be chosen under *Plate*.
 - **Check of the solution.** PERM corrects the solution until the residual stops falling. It accepts the solution when the
   residual is below 1e-6 or when a further correction no longer changes the displacements (less than 1e-4 of the largest). Models
   with stiff links cannot reach the first limit in double precision; v32 then solved a second time with a method that needs

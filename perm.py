@@ -12808,7 +12808,7 @@ PERM_GIRDER_CHECKS = False        # girder-bridge advice in the console; span, g
 PERM_BRIDGE_PRESET = {
     "perm_opt_patch_loads": True, "perm_opt_patch_length": 0.25, "perm_opt_patch_width": 0.25,
     "perm_opt_bearing_pads": True, "perm_opt_pad_length": 0.20, "perm_opt_pad_width": 0.10,
-    "perm_opt_post_plates": True, "perm_opt_plate_model": 'SHELL', "perm_opt_plate_size": 0.15,
+    "perm_opt_post_plates": True, "perm_opt_plate_model": 'RIGID', "perm_opt_plate_size": 0.15,
     "perm_opt_plate_thickness": 0.015, "perm_opt_plate_E": 200.0e9, "perm_opt_plate_nu": 0.3,
     "perm_opt_plate_density": 7850.0,
     "perm_opt_tie_layers": True, "perm_opt_tie_max_plan": 0.03, "perm_opt_tie_max_rise": 0.25,
@@ -12987,7 +12987,7 @@ class PERM_OT_InstallSciPy(bpy.types.Operator):
 
 
 class PERM_OT_BridgePreset(bpy.types.Operator):
-    """Switch on the connection details of the girder-bridge study with the paper's sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts on 0.15 m x 15 mm base plates, offset layers tied through the thickness, 0.25 m local zones and the girder checks"""
+    """Switch on the connection details of the girder-bridge study with the paper's sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts tied rigidly to the slab over 0.15 x 0.15 m, offset layers tied through the thickness, 0.25 m local zones and the girder checks"""
     bl_idname = "perm.bridge_preset"
     bl_label = "Bridge preset (paper settings)"
     bl_options = {'REGISTER', 'UNDO'}

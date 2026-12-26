@@ -158,13 +158,13 @@ new model**. **Bridge preset (paper settings)** switches them on with the paper'
 |---|---|
 | Point loads on a patch | 0.25 m × 0.25 m |
 | Supports on bearing pads | 0.20 m along the span × 0.10 m across |
-| Posts on base plates | steel plate of shell elements, 0.15 m square, 15 mm thick, E 200 GPa, ν 0.3, 7850 kg/m³ |
+| Posts on base plates | *Rigid plate*, 0.15 m square: each post is tied rigidly to the deck, and no steel plate is modelled |
 | Tie offset layers together | plan distance ≤ 0.03 m, rise ≤ 0.25 m |
 | Local zone radius | 0.25 m |
 | Girder checks and span report | on |
 
-A model made with PERM v27–v31 had these details always on. Click the preset once in such a file to
-reproduce its earlier results.
+A model made with PERM v27–v31 had these details always on. To reproduce its earlier results, click the preset
+once in such a file. For v28–v31, also set *Plate* to *Steel plate (shell elements)*, which those versions used.
 
 ## Verification
 
