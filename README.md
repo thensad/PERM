@@ -33,7 +33,7 @@ the movement.*
 | Connections | Fixed, pinned and hinged joints between separate parts of one mesh, with automatic contact detection. |
 | Results | Deformed shape, von Mises, principal and Cartesian stresses at the top and bottom fibre, bending moments, support reactions; hover inspector; text report and CSV log per analysis; JSON export of the model as analysed. |
 | Modal analysis | Natural frequencies, effective modal mass, mode shapes that move on the model in the 3D view, and frequency response (accelerance, mobility, receptance) for a hammer point and up to eight response points, with damping values you type in. |
-| Bridge details (optional) | Loading patches, bearing pads, post base plates, ties between offset layers, girder checks. Off for a new model; one button sets the values used in the paper. |
+| Bridge details (optional) | Loading patches, bearing pads, post base plates, ties between offset layers, girder checks. Off for a new model; one button sets values for a girder bridge. |
 
 **RUN ANALYSIS** is **linear elastic, static, small displacements**; the modal analysis uses the same linear model. Nonlinear
 materials, large displacements, buckling and time-history analysis are not covered.
@@ -150,9 +150,9 @@ The full description of every section and every command is in [docs/USER_GUIDE.m
 
 ## Bridge preset
 
-PERM was developed on a reality-captured model of a precast girder bridge (see *How to cite*). Four connection
-details and a set of girder checks from that study are options in *8b. Connection details*; all are **off for a
-new model**. **Bridge preset (paper settings)** switches them on with the paper's values:
+PERM was developed on a reality-captured model of a precast girder bridge. Four connection
+details and a set of girder checks from that work are options in *8b. Connection details*; all are **off for a
+new model**. **Bridge preset** switches them on with these values:
 
 | Option | Preset |
 |---|---|
@@ -235,9 +235,9 @@ LICENSE                 GNU General Public License v3
 
 ## How to cite
 
-S. Nuraliyev and F. Luleci, "Physics-encoded reality modeling for structural analysis of textured infrastructure meshes," manuscript in preparation, 2026.
+S. Nuraliyev and F. Luleci, *PERM: Physics-Encoded Reality Modeling*, version 41, 2026. https://github.com/thensad/PERM
 
-The reference will be updated when the paper is published. See also `CITATION.cff`.
+See also `CITATION.cff`.
 
 ## License
 

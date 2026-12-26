@@ -27,7 +27,7 @@ in v41** (same elements, same assembly); new are the library that solves the equ
 
 ### Changed
 
-- **Bridge preset (paper settings)** ties the posts rigidly to the deck (*Plate: Rigid plate*, 0.15 m square), as in the paper.
+- **Bridge preset** ties the posts rigidly to the deck (*Plate: Rigid plate*, 0.15 m square).
   It used to set a steel plate of shell elements, which can still be chosen under *Plate*.
 - **Check of the solution.** PERM corrects the solution until the residual stops falling. It accepts the solution when the
   residual is below 1e-6 or when a further correction no longer changes the displacements (less than 1e-4 of the largest). Models
@@ -46,7 +46,7 @@ add-on usable on any surface mesh.
 
 - **Bridge details are options, off by default.** Loading patches, bearing pads, post base plates and ties
   between offset layers were always on in v27–v31. They are now set per scene in *8b. Connection details*, all
-  off for a new model. **Bridge preset (paper settings)** switches them on with the v27–v31 values; the results
+  off for a new model. **Bridge preset** switches them on with the v27–v31 values; the results
   are then those of v31. *A file made with v27–v31 needs the preset once to reproduce its earlier results.*
 - **Girder checks are an option, off by default.** The support advice in the console (clamping, thrust), and in
   the report the span, the positions a/L, the deflection per girder line, the 0.1–0.9 L stress lines and the

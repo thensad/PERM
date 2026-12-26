@@ -12804,7 +12804,7 @@ class PERM_OT_ReinforcementRules(bpy.types.Operator):
 # ── detail options of the scene ────────────────────────────────────────────────────────────────
 PERM_GIRDER_CHECKS = False        # girder-bridge advice in the console; span, girder-line and midspan parts of the report
 
-# scene property -> value in 'Bridge preset (paper settings)'
+# scene property -> value in 'Bridge preset'
 PERM_BRIDGE_PRESET = {
     "perm_opt_patch_loads": True, "perm_opt_patch_length": 0.25, "perm_opt_patch_width": 0.25,
     "perm_opt_bearing_pads": True, "perm_opt_pad_length": 0.20, "perm_opt_pad_width": 0.10,
@@ -12987,9 +12987,9 @@ class PERM_OT_InstallSciPy(bpy.types.Operator):
 
 
 class PERM_OT_BridgePreset(bpy.types.Operator):
-    """Switch on the connection details of the girder-bridge study with the paper's sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts tied rigidly to the slab over 0.15 x 0.15 m, offset layers tied through the thickness, 0.25 m local zones and the girder checks"""
+    """Switch on the connection details for a girder bridge with preset sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts tied rigidly to the slab over 0.15 x 0.15 m, offset layers tied through the thickness, 0.25 m local zones and the girder checks"""
     bl_idname = "perm.bridge_preset"
-    bl_label = "Bridge preset (paper settings)"
+    bl_label = "Bridge preset"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -12997,7 +12997,7 @@ class PERM_OT_BridgePreset(bpy.types.Operator):
         for k, v in PERM_BRIDGE_PRESET.items():
             setattr(scn, k, v)
         scn.perm_opt_show = True
-        self.report({'INFO'}, "PERM: bridge preset set (connection details on, paper sizes)")
+        self.report({'INFO'}, "PERM: bridge preset set (connection details on, preset sizes)")
         return {'FINISHED'}
 
 
