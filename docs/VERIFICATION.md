@@ -1,9 +1,9 @@
 # Verification
 
-PERM v41 (`perm.py`, SHA-256 `2dcc1d64022ea3fe…`), December 2026. The numbers on this page come from the scripts in `tests/`,
+PERM v41 (`perm.py`, SHA-256 `383553f4db3c93b5…`), December 2026. The numbers on this page come from the scripts in `tests/`,
 except the speed table and the large model. How to run them: [tests/README.md](../tests/README.md).
 
-The last change of `perm.py` ties the posts of the bridge preset rigidly to the deck. All scripts except `test_ui.py` were run again
+The last functional change of `perm.py` ties the posts of the bridge preset rigidly to the deck. All scripts except `test_ui.py` were run again
 after it on Linux and gave the same numbers. The Windows runs and `test_ui.py` are from before this change.
 
 These checks show that PERM solves its equations correctly and agrees with known solutions. They do not show that a model of

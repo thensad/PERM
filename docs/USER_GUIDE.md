@@ -305,7 +305,7 @@ materials and thicknesses it used, the mass, the supports and every warning.
 
 ## 8b. Connection details
 
-Options that refine how loads and supports meet the mesh. They come from the girder-bridge study and are
+Options that refine how loads and supports meet the mesh. They come from work on a girder bridge and are
 **off for a new model**. Click the small arrow to open the section.
 
 | Option | What it does |
@@ -368,7 +368,7 @@ The directions are straight lines (span, across, vertical), so the layout is not
 If the text block is missing or cannot be read, the report and the status
 bar say that the layout was **not** used.
 
-**Bridge preset (paper settings)** sets the other options of this section to the values of the study; **All details off**
+**Bridge preset** sets the other options of this section to values for a girder bridge; **All details off**
 switches them off and keeps the sizes. Neither changes the reinforcement layout.
 
 ## 9. Results Visualization
@@ -586,7 +586,7 @@ All 79 operators of the add-on (`bpy.ops.perm.<name>`). Arguments are shown with
 
 | Operator | What it does | Arguments |
 |---|---|---|
-| `bridge_preset` | Switch on the connection details of the girder-bridge study with the paper's sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts tied rigidly to the slab over 0.15 x 0.15 m, offset layers tied through the thickness, 0.25 m local zones and the girder checks | – |
+| `bridge_preset` | Switch on the connection details for a girder bridge with preset sizes: point loads on 0.25 m patches, supports on 0.20 x 0.10 m bearing pads, steel posts tied rigidly to the slab over 0.15 x 0.15 m, offset layers tied through the thickness, 0.25 m local zones and the girder checks | – |
 | `reset_details` | Switch every connection detail off: loads on their nodes, supports at their nodes, no base plates, no layer ties, no local zones, no girder checks (the plain shell model) | – |
 
 ### 8b. Reinforcement layout
