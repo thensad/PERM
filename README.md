@@ -18,11 +18,6 @@ than real.*
 *Modal analysis of the same model, updated with measured vibrations: the torsional mode, shown slower than real. Colors: size of
 the movement.*
 
-![A fused LiDAR and photogrammetry mesh of a precast girder bridge analysed with PERM: displacement magnitude in mm under three 20 kN point loads, deformation exaggerated, with the support reactions](docs/images/bridge_fused_displacement.png)
-
-*A fused LiDAR and photogrammetry mesh of a precast girder bridge, analysed with PERM: displacement magnitude
-(mm) under three 20 kN point loads (deformation exaggerated) and the support reactions on the bearing pads.*
-
 ![The example slab: von Mises map, support reactions and the PERM panel](docs/images/results_von_mises.png)
 
 ## What it does
